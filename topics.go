@@ -512,6 +512,15 @@ func (x *TopicsIndex) seek(filter string, d int) *particle {
 	return n
 }
 
+// retained returns the path of the particle's retained message. RetainMessage
+// changes it under the particle's lock, so readers that don't hold the index
+// lock must take it too.
+func (d *particle) retained() string {
+	d.Lock()
+	defer d.Unlock()
+	return d.retainPath
+}
+
 // trim removes empty filter particles from the index.
 func (x *TopicsIndex) trim(n *particle) {
 	for n.parent != nil && n.retainPath == "" && n.particles.len()+n.subscriptions.Len()+n.shared.Len()+n.inlineSubscriptions.Len() == 0 {
@@ -551,8 +560,8 @@ func (x *TopicsIndex) scanMessages(filter string, d int, n *particle, pks []pack
 			}
 
 			if !hasNext {
-				if adjacent.retainPath != "" {
-					if pk, ok := x.Retained.Get(adjacent.retainPath); ok {
+				if path := adjacent.retained(); path != "" {
+					if pk, ok := x.Retained.Get(path); ok {
 						pks = append(pks, pk)
 					}
 				}
@@ -570,7 +579,7 @@ func (x *TopicsIndex) scanMessages(filter string, d int, n *particle, pks []pack
 			return x.scanMessages(filter, d+1, particle, pks)
 		}
 
-		if pk, ok := x.Retained.Get(particle.retainPath); ok {
+		if pk, ok := x.Retained.Get(particle.retained()); ok {
 			pks = append(pks, pk)
 		}
 	}

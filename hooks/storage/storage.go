@@ -42,6 +42,8 @@ type Client struct {
 	Listener        string           `json:"listener"`        // the listener the client connected on
 	ProtocolVersion byte             `json:"protocolVersion"` // mqtt protocol version of the client
 	Clean           bool             `json:"clean"`           // if the client requested a clean start/session
+
+	Disconnected int64 `json:"disconnected,omitempty"` // unix seconds, zero for a connected client
 }
 
 // ClientProperties contains a limited set of the mqtt v5 properties specific to a client connection.
