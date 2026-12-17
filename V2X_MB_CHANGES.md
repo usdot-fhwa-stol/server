@@ -1,14 +1,11 @@
-# Mochi MQTT (patched copy)
+# V2X-MB changes to Mochi MQTT
 
-This directory is a copy of [Mochi MQTT](https://github.com/mochi-mqtt/server)
-`v2.7.9` (commit `5b7f94bde4072edf6db62b69345f9454cae4936f`), released under the MIT
-license in [`LICENSE.md`](LICENSE.md). `mqtt-broker/go.mod` points the module at it
-with a `replace` directive.
+This fork is based on [Mochi MQTT v2.7.9](https://github.com/mochi-mqtt/server/tree/5b7f94bde4072edf6db62b69345f9454cae4936f)
+and retains the upstream [MIT license](LICENSE.md).
 
-Left out of the copy: `examples/`, `cmd/`, the upstream `.github/`, `Dockerfile`,
-`config.yaml` and the translated READMEs. Everything else is unchanged except for the
-patches below. Each patch is kept small so it can be offered upstream; once upstream
-has an equivalent, drop the copy and the `replace` line.
+The V2X-MB broker in [v2x-app-api](https://github.com/usdot-fhwa-stol/v2x-app-api)
+imports this fork as `github.com/usdot-fhwa-stol/server/v2`. When upgrading Mochi,
+check each change below against upstream and drop any patch that upstream now covers.
 
 ## Patches
 

@@ -1,4 +1,4 @@
-// Tests for the local patches described in PATCHES.md.
+// Tests for the V2X-MB changes described in V2X_MB_CHANGES.md.
 
 package mqtt
 
