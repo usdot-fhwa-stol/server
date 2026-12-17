@@ -300,6 +300,20 @@ func (cl *Client) NextPacketID() (i uint32, err error) {
 	}
 }
 
+// canReplay drops queued publishes whose read permission was revoked.
+// Acknowledgement packets must still complete their QoS handshakes.
+func (cl *Client) canReplay(pk packets.Packet) bool {
+	if pk.FixedHeader.Type != packets.Publish || cl.ops.hooks.OnACLCheck(cl, pk.TopicName, false) {
+		return true
+	}
+	if cl.State.Inflight.Delete(pk.PacketID) {
+		cl.ops.hooks.OnQosDropped(cl, pk)
+		atomic.AddInt64(&cl.ops.info.Inflight, -1)
+		cl.State.Inflight.IncreaseSendQuota()
+	}
+	return false
+}
+
 // ResendInflightMessages attempts to resend any pending inflight messages to connected clients.
 func (cl *Client) ResendInflightMessages(force bool) error {
 	if cl.State.Inflight.Len() == 0 {
@@ -307,6 +321,9 @@ func (cl *Client) ResendInflightMessages(force bool) error {
 	}
 
 	for _, tk := range cl.State.Inflight.GetAll(false) {
+		if !cl.canReplay(tk) {
+			continue
+		}
 		if tk.FixedHeader.Type == packets.Publish {
 			tk.FixedHeader.Dup = true // [MQTT-3.3.1-1] [MQTT-3.3.1-3]
 		}

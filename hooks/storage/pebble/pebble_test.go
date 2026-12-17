@@ -285,6 +285,41 @@ func TestOnDisconnectSessionTakenOver(t *testing.T) {
 	teardown(t, h.config.Path, h)
 }
 
+func TestPersistDisconnectedSession(t *testing.T) {
+	h := new(Hook)
+	h.SetOpts(logger, nil)
+	require.NoError(t, h.Init(&Options{Path: t.TempDir()}))
+	defer h.Stop()
+	s := mqtt.New(nil)
+	defer s.Close()
+	cl := s.NewClient(nil, "test", "car", false)
+	cl.Properties.ProtocolVersion = 5
+	cl.Properties.Props = packets.Properties{SessionExpiryInterval: 30, SessionExpiryIntervalFlag: true}
+	cl.Stop(nil)
+	h.OnDisconnect(cl, nil, false)
+	clients, err := h.StoredClients()
+	require.NoError(t, err)
+	require.Len(t, clients, 1)
+	require.Equal(t, cl.StopTime(), clients[0].Disconnected)
+	require.True(t, clients[0].Properties.SessionExpiryIntervalFlag)
+	require.Equal(t, uint32(30), clients[0].Properties.SessionExpiryInterval)
+}
+
+func TestOnlyGrantedSubscriptionsPersist(t *testing.T) {
+	h := new(Hook)
+	h.SetOpts(logger, nil)
+	require.NoError(t, h.Init(&Options{Path: t.TempDir()}))
+	defer h.Stop()
+	pk := packets.Packet{Filters: packets.Subscriptions{{Filter: "allowed"}, {Filter: "denied"}}}
+	h.OnSubscribed(client, pk, []byte{1, packets.ErrNotAuthorized.Code})
+	h.OnSubscribed(client, pk, []byte{128, 128})
+	subs, err := h.StoredSubscriptions()
+	require.NoError(t, err)
+	require.Len(t, subs, 1)
+	require.Equal(t, "allowed", subs[0].Filter)
+	require.Equal(t, byte(1), subs[0].Qos)
+}
+
 func TestOnSubscribedThenOnUnsubscribed(t *testing.T) {
 	h := new(Hook)
 	h.SetOpts(logger, nil)
