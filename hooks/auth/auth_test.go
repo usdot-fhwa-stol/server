@@ -9,8 +9,8 @@ import (
 	"os"
 	"testing"
 
-	mqtt "github.com/mochi-mqtt/server/v2"
-	"github.com/mochi-mqtt/server/v2/packets"
+	mqtt "github.com/usdot-fhwa-stol/server/v2"
+	"github.com/usdot-fhwa-stol/server/v2/packets"
 	"github.com/stretchr/testify/require"
 )
 

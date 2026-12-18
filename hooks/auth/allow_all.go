@@ -7,8 +7,8 @@ package auth
 import (
 	"bytes"
 
-	"github.com/mochi-mqtt/server/v2"
-	"github.com/mochi-mqtt/server/v2/packets"
+	"github.com/usdot-fhwa-stol/server/v2"
+	"github.com/usdot-fhwa-stol/server/v2/packets"
 )
 
 // AllowHook is an authentication hook which allows connection access

@@ -17,8 +17,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mochi-mqtt/server/v2/packets"
-	"github.com/mochi-mqtt/server/v2/system"
+	"github.com/usdot-fhwa-stol/server/v2/packets"
+	"github.com/usdot-fhwa-stol/server/v2/system"
 
 	"github.com/stretchr/testify/require"
 )
@@ -417,6 +417,7 @@ func TestClientResendInflightMessages(t *testing.T) {
 func TestClientResendInflightMessagesWriteFailure(t *testing.T) {
 	pk1 := packets.TPacketData[packets.Publish].Get(packets.TPublishQos1Dup)
 	cl, r, _ := newTestClient()
+	require.NoError(t, cl.ops.hooks.Add(new(AllowHook), nil))
 	_ = r.Close()
 
 	cl.State.Inflight.Set(*pk1.Packet)

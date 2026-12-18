@@ -11,15 +11,14 @@ import (
 	"log/slog"
 	"net"
 	"strconv"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/mochi-mqtt/server/v2/hooks/storage"
-	"github.com/mochi-mqtt/server/v2/listeners"
-	"github.com/mochi-mqtt/server/v2/packets"
-	"github.com/mochi-mqtt/server/v2/system"
+	"github.com/usdot-fhwa-stol/server/v2/hooks/storage"
+	"github.com/usdot-fhwa-stol/server/v2/listeners"
+	"github.com/usdot-fhwa-stol/server/v2/packets"
+	"github.com/usdot-fhwa-stol/server/v2/system"
 
 	"github.com/stretchr/testify/require"
 )
@@ -267,7 +266,7 @@ func TestServerAddListenersFromConfig(t *testing.T) {
 	s.Log = logger
 
 	lc := []listeners.Config{
-		{Type: listeners.TypeTCP, ID: "tcp", Address: ":1883"},
+		{Type: listeners.TypeTCP, ID: "tcp", Address: "127.0.0.1:0"},
 		{Type: listeners.TypeWS, ID: "ws", Address: ":1882"},
 		{Type: listeners.TypeHealthCheck, ID: "health", Address: ":1881"},
 		{Type: listeners.TypeSysInfo, ID: "info", Address: ":1880"},
@@ -281,7 +280,7 @@ func TestServerAddListenersFromConfig(t *testing.T) {
 	require.Equal(t, 6, s.Listeners.Len())
 
 	tcp, _ := s.Listeners.Get("tcp")
-	require.Equal(t, "[::]:1883", tcp.Address())
+	require.Regexp(t, `^127\.0\.0\.1:[1-9][0-9]*$`, tcp.Address())
 
 	ws, _ := s.Listeners.Get("ws")
 	require.Equal(t, ":1882", ws.Address())
@@ -1492,6 +1491,7 @@ func TestServerBuildAckPahoCompatibility(t *testing.T) {
 func TestServerProcessPacketAndNextImmediate(t *testing.T) {
 	s := newServer()
 	cl, r, w := newTestClient()
+	cl.ops.hooks = s.hooks
 
 	next := *packets.TPacketData[packets.Publish].Get(packets.TPublishQos1).Packet
 	next.Expiry = -1
@@ -1717,24 +1717,21 @@ func TestServerProcessPublishACLCheckDeny(t *testing.T) {
 			cl.Properties.ProtocolVersion = tx.protocolVersion
 			s.Clients.Add(cl)
 
-			wg := sync.WaitGroup{}
-			wg.Add(1)
+			result := make(chan error, 1)
 			go func() {
-				defer wg.Done()
-				err := s.processPublish(cl, tx.pk)
-				require.ErrorIs(t, err, tx.expectErr)
+				result <- s.processPublish(cl, tx.pk)
 				_ = w.Close()
 			}()
 
 			buf, err := io.ReadAll(r)
 			require.NoError(t, err)
+			require.ErrorIs(t, <-result, tx.expectErr)
 
 			if tx.expectReponse != nil {
 				require.Equal(t, tx.expectReponse, buf)
 			}
 
 			require.Equal(t, tx.expectDisconnect, cl.Closed())
-			wg.Wait()
 		})
 	}
 }
