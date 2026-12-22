@@ -77,8 +77,11 @@ live delivery. This lets the regional branch track delivery per connection.
 
 ### 6. Refused publishes and connections
 
-A publish hook rejecting a QoS 2 message returns its reason in PUBREC.
-QoS 1 continues to use PUBACK.
+A publish that `OnPublish` refuses with a `packets.Code`, wrapped or not, is never
+retained or delivered. MQTT 5 clients get the reason in PUBACK for QoS 1 and in
+PUBREC for QoS 2. MQTT 3 has no reason codes, so those clients get a normal
+acknowledgement. QoS 0 publishes are dropped. An error without a `packets.Code` is
+only logged, as in upstream.
 
 If `OnConnect` returns a `packets.Code` of 0x80 or higher, the client gets a CONNACK
 with that code before the connection closes. MQTT 3 clients get the matching return
@@ -103,6 +106,9 @@ a pending Will under the session lock. The Will delay ends at publication, when
 the retained lifetime begins. The publish denial test waits for disconnect
 processing to finish before checking the client state.
 
+The session expiry interval in an MQTT 5 DISCONNECT is limited to
+`MaximumSessionExpiryInterval`, like the one in CONNECT.
+
 ### 9. Stalled and silent connections
 
 `DisconnectClient` closes the connection if the DISCONNECT packet can't be written
@@ -114,3 +120,11 @@ connection is blocked doesn't block the publisher.
 A new connection has 10 seconds to send CONNECT, including the TLS handshake. After
 that the keepalive deadline applies, or none if the keepalive is 0. `Close` also ends
 connections that have not finished connecting and refuses new ones.
+
+### 10. Topic aliases
+
+An inbound topic alias is resolved before the topic and ACL checks, so a publish that
+carries only an alias is authorized against its real topic. The alias is stored even
+if the publish is refused. The client doesn't know about a refusal at QoS 0 and may
+send only the alias next, which would otherwise mean an unknown alias or the previous
+topic. An unknown alias is a protocol error and disconnects the client.

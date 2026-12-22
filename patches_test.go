@@ -846,6 +846,113 @@ func (h *refuseHook) OnPublish(_ *Client, pk packets.Packet) (packets.Packet, er
 	return pk, h.publish
 }
 
+func TestRefusedPublishIsNotDelivered(t *testing.T) {
+	for _, refusal := range []error{packets.ErrNotAuthorized, fmt.Errorf("policy: %w", packets.ErrNotAuthorized)} {
+		for _, version := range []byte{4, 5} {
+			for qos := byte(0); qos <= 2; qos++ {
+				t.Run(fmt.Sprintf("%v v%d qos %d", refusal, version, qos), func(t *testing.T) {
+					s := newPeerServer(t)
+					s.Options.Capabilities.ReceiveMaximum = 10
+					require.NoError(t, s.AddHook(&refuseHook{publish: refusal}, nil))
+					watcher := connectPeer(t, s, 5, "watcher", nil)
+					s.Topics.Subscribe("watcher", packets.Subscription{Filter: "refused"})
+					p := connectPeer(t, s, version, "car", nil)
+					pk := packets.Packet{
+						FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: qos, Retain: true},
+						TopicName:   "refused",
+						Payload:     []byte("x"),
+					}
+					if qos > 0 {
+						pk.PacketID = 7
+					}
+					p.send(pk)
+
+					if qos > 0 {
+						ack := p.read()
+						require.Equal(t, map[byte]byte{1: packets.Puback, 2: packets.Pubrec}[qos], ack.FixedHeader.Type)
+						require.Equal(t, map[byte]byte{4: 0, 5: packets.ErrNotAuthorized.Code}[version], ack.ReasonCode)
+					}
+					if qos == 2 && version == 4 {
+						p.send(packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Pubrel, Qos: 1}, PacketID: 7})
+						require.Equal(t, packets.Pubcomp, p.read().FixedHeader.Type)
+					}
+					p.ping() // the connection stays open
+					watcher.ping()
+					require.Empty(t, s.Topics.Messages("refused"))
+					require.Zero(t, atomic.LoadInt64(&s.Info.Inflight))
+				})
+			}
+		}
+	}
+}
+
+func TestTopicAliasIsResolvedBeforeAuthorization(t *testing.T) {
+	s := New(&Options{Logger: logger})
+	t.Cleanup(func() { _ = s.Close() })
+	hook := new(refuseHook)
+	require.NoError(t, s.AddHook(hook, nil))
+	p := connectPeer(t, s, 5, "car", nil)
+	publish := func(topic, payload string) byte {
+		p.send(packets.Packet{
+			FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1, Retain: true},
+			PacketID:    1,
+			TopicName:   topic,
+			Payload:     []byte(payload),
+			Properties:  packets.Properties{TopicAlias: 1, TopicAliasFlag: true},
+		})
+		return p.read().ReasonCode
+	}
+	retained := func(topic string) string {
+		pk, _ := s.Topics.Retained.Get(topic)
+		return string(pk.Payload)
+	}
+
+	require.Less(t, publish("open", "1"), packets.ErrUnspecifiedError.Code)
+	require.Less(t, publish("", "2"), packets.ErrUnspecifiedError.Code)
+	require.Equal(t, "2", retained("open"))
+
+	hook.denied.Store("open")
+	require.Equal(t, packets.ErrNotAuthorized.Code, publish("", "3"))
+	require.Equal(t, "2", retained("open"))
+
+	// A refused publish still moves the alias, or the next one would reach the old topic.
+	hook.denied.Store("secret")
+	require.Equal(t, packets.ErrNotAuthorized.Code, publish("secret", "4"))
+	require.Equal(t, packets.ErrNotAuthorized.Code, publish("", "5"))
+	require.Equal(t, "2", retained("open"))
+	hook.denied.Store("")
+	require.Less(t, publish("", "6"), packets.ErrUnspecifiedError.Code)
+	require.Equal(t, "6", retained("secret"))
+}
+
+func TestInvalidTopicAliasDisconnects(t *testing.T) {
+	tt := []struct {
+		name     string
+		topic    string
+		alias    uint16
+		expected packets.Code
+	}{
+		{"unknown", "", 1, packets.ErrProtocolViolationNoTopic},
+		{"above the maximum", "open", 6, packets.ErrTopicAliasInvalid},
+		{"zero", "open", 0, packets.ErrTopicAliasInvalid},
+	}
+	for _, tx := range tt {
+		t.Run(tx.name, func(t *testing.T) {
+			s := newPeerServer(t)
+			s.Options.Capabilities.TopicAliasMaximum = 5
+			cl := s.NewClient(nil, "test", "car", false)
+			cl.Properties.ProtocolVersion = 5
+			err := s.receivePacket(cl, packets.Packet{
+				FixedHeader: packets.FixedHeader{Type: packets.Publish},
+				TopicName:   tx.topic,
+				Properties:  packets.Properties{TopicAlias: tx.alias, TopicAliasFlag: true},
+			})
+			require.Equal(t, tx.expected, err)
+			require.Equal(t, tx.expected, cl.StopCause())
+		})
+	}
+}
+
 func TestOnConnectErrorSendsConnack(t *testing.T) {
 	const none = 0xFF
 	tt := []struct {
@@ -879,5 +986,19 @@ func TestOnConnectErrorSendsConnack(t *testing.T) {
 				require.ErrorIs(t, waitErr(t, p.done), tx.err)
 			})
 		}
+	}
+}
+
+func TestSessionExpiryInDisconnectIsLimited(t *testing.T) {
+	for requested, expected := range map[uint32]uint32{40: 40, 4294967295: 60} {
+		s := newPeerServer(t)
+		s.Options.Capabilities.MaximumSessionExpiryInterval = 60
+		cl := s.NewClient(nil, "test", "car", false)
+		cl.Properties.ProtocolVersion = 5
+		cl.Properties.Props.SessionExpiryInterval = 30
+		require.NoError(t, s.processDisconnect(cl, packets.Packet{
+			Properties: packets.Properties{SessionExpiryInterval: requested, SessionExpiryIntervalFlag: true},
+		}))
+		require.Equal(t, expected, cl.Properties.Props.SessionExpiryInterval)
 	}
 }
