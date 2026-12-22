@@ -12,11 +12,11 @@ import (
 	"time"
 
 	pebbledb "github.com/cockroachdb/pebble"
+	"github.com/stretchr/testify/require"
 	mqtt "github.com/usdot-fhwa-stol/server/v2"
 	"github.com/usdot-fhwa-stol/server/v2/hooks/storage"
 	"github.com/usdot-fhwa-stol/server/v2/packets"
 	"github.com/usdot-fhwa-stol/server/v2/system"
-	"github.com/stretchr/testify/require"
 )
 
 var (

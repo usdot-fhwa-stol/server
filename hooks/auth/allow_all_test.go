@@ -7,9 +7,9 @@ package auth
 import (
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"github.com/usdot-fhwa-stol/server/v2"
 	"github.com/usdot-fhwa-stol/server/v2/packets"
-	"github.com/stretchr/testify/require"
 )
 
 func TestAllowAllID(t *testing.T) {

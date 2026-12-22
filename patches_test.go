@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"github.com/usdot-fhwa-stol/server/v2/hooks/storage"
 	"github.com/usdot-fhwa-stol/server/v2/packets"
-	"github.com/stretchr/testify/require"
 )
 
 // selectHook adds subscribers to every publish and replaces the retained
@@ -50,6 +50,21 @@ func TestHooksOnSelectRetained(t *testing.T) {
 	require.Equal(t, pks, h.OnSelectRetained(new(Client), packets.Subscription{Filter: "a/b/c"}, pks))
 }
 
+// requireReceived reads the expected bytes, then closes the connection and checks
+// that nothing follows them.
+func requireReceived(t *testing.T, r, w net.Conn, want []byte) {
+	t.Helper()
+	require.NoError(t, r.SetReadDeadline(time.Now().Add(5*time.Second)))
+	buf := make([]byte, len(want))
+	_, err := io.ReadFull(r, buf)
+	require.NoError(t, err)
+	require.Equal(t, want, buf)
+	_ = w.Close()
+	rest, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.Empty(t, rest)
+}
+
 func TestPublishToSubscribersCallsSelectHookWithoutSharedSubscriptions(t *testing.T) {
 	s := newServer()
 	hook := &selectHook{addClient: "cl2"}
@@ -63,20 +78,11 @@ func TestPublishToSubscribersCallsSelectHookWithoutSharedSubscriptions(t *testin
 	s.Clients.Add(cl2)
 	require.True(t, s.Topics.Subscribe(cl.ID, packets.Subscription{Filter: "a/b/c"}))
 
-	recv1, recv2 := make(chan []byte), make(chan []byte)
-	go func() { buf, _ := io.ReadAll(r1); recv1 <- buf }()
-	go func() { buf, _ := io.ReadAll(r2); recv2 <- buf }()
-
-	go func() {
-		s.publishToSubscribers(*packets.TPacketData[packets.Publish].Get(packets.TPublishBasic).Packet)
-		time.Sleep(time.Millisecond)
-		_ = w1.Close()
-		_ = w2.Close()
-	}()
+	s.publishToSubscribers(*packets.TPacketData[packets.Publish].Get(packets.TPublishBasic).Packet)
 
 	want := packets.TPacketData[packets.Publish].Get(packets.TPublishBasic).RawBytes
-	require.Equal(t, want, <-recv1)
-	require.Equal(t, want, <-recv2)
+	requireReceived(t, r1, w1, want)
+	requireReceived(t, r2, w2, want)
 	require.Equal(t, 1, hook.calls)
 }
 
@@ -92,15 +98,8 @@ func TestPublishRetainedToClientAddsMessagesFromHook(t *testing.T) {
 
 	cl, r, w := newTestClient()
 	s.Clients.Add(cl)
-	go func() {
-		s.publishRetainedToClient(cl, packets.Subscription{Filter: "d/e"}, false)
-		time.Sleep(time.Millisecond)
-		_ = w.Close()
-	}()
-
-	buf, err := io.ReadAll(r)
-	require.NoError(t, err)
-	require.Equal(t, packets.TPacketData[packets.Publish].Get(packets.TPublishRetain).RawBytes, buf)
+	s.publishRetainedToClient(cl, packets.Subscription{Filter: "d/e"}, false)
+	requireReceived(t, r, w, packets.TPacketData[packets.Publish].Get(packets.TPublishRetain).RawBytes)
 }
 
 func TestPublishRetainedToClientDropsMessagesRemovedByHook(t *testing.T) {
@@ -111,17 +110,10 @@ func TestPublishRetainedToClientDropsMessagesRemovedByHook(t *testing.T) {
 		return nil
 	}}, nil))
 
-	cl, r, w := newTestClient()
-	s.Clients.Add(cl)
-	go func() {
-		s.publishRetainedToClient(cl, packets.Subscription{Filter: "a/b/c"}, false)
-		time.Sleep(time.Millisecond)
-		_ = w.Close()
-	}()
-
-	buf, err := io.ReadAll(r)
-	require.NoError(t, err)
-	require.Empty(t, buf)
+	conn, _ := net.Pipe()
+	cl := s.NewClient(conn, "test", "car", false) // without a write loop, so a queued message would stay visible
+	s.publishRetainedToClient(cl, packets.Subscription{Filter: "a/b/c"}, false)
+	require.Empty(t, cl.State.outbound)
 }
 
 func TestRetainedMessagesReadWhileRetaining(t *testing.T) {
