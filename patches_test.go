@@ -821,6 +821,103 @@ func TestConcurrentTakeovers(t *testing.T) {
 	h.requireEndedOnce(t, connections)
 }
 
+func publishQos1(s *Server, topic string) {
+	s.publishToSubscribers(packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1}, TopicName: topic})
+}
+
+// connectOneAtATime connects a client that accepts one unacknowledged message.
+func connectOneAtATime(t *testing.T, s *Server) (*testPeer, *Client) {
+	s.Options.Capabilities.ReceiveMaximum = 10
+	p := connectPeer(t, s, 5, "car", func(pk *packets.Packet) {
+		pk.Properties.ReceiveMaximum = 1
+		pk.Properties.SessionExpiryInterval = 30
+		pk.Properties.SessionExpiryIntervalFlag = true
+	})
+	cl, ok := s.Clients.Get("car")
+	require.True(t, ok)
+	return p, cl
+}
+
+func TestDelayedPublishKeepsSendQuota(t *testing.T) {
+	s := newPeerServer(t)
+	p, cl := connectOneAtATime(t, s)
+	s.Topics.Subscribe("car", packets.Subscription{Filter: "#", Qos: 1})
+	const messages = 4
+	for i := 0; i < messages; i++ {
+		publishQos1(s, "m")
+	}
+	for i := 0; i < messages; i++ {
+		pk := p.read()
+		require.Equal(t, packets.Publish, pk.FixedHeader.Type)
+		require.Equal(t, messages-i, cl.State.Inflight.Len()) // stays inflight until acknowledged
+		p.puback(pk.PacketID)
+	}
+	p.ping()
+	require.Zero(t, cl.State.Inflight.Len())
+	require.Zero(t, atomic.LoadInt64(&s.Info.Inflight))
+	require.Equal(t, int32(1), atomic.LoadInt32(&cl.State.Inflight.sendQuota))
+
+	publishQos1(s, "last")
+	require.Equal(t, "last", p.read().TopicName)
+}
+
+func TestReconnectKeepsReceiveMaximum(t *testing.T) {
+	s := newPeerServer(t)
+	p, cl := connectOneAtATime(t, s)
+	sub := packets.Subscription{Filter: "#", Qos: 1}
+	s.Topics.Subscribe("car", sub)
+	cl.State.Subscriptions.Add(sub.Filter, sub)
+	publishQos1(s, "sent")
+	first := p.read()
+	publishQos1(s, "waiting")
+	p.Stop(nil)
+	waitErr(t, p.done)
+
+	p, cl = connectOneAtATime(t, s)
+	resent := p.read()
+	require.Equal(t, first.PacketID, resent.PacketID)
+	require.True(t, resent.FixedHeader.Dup)
+	p.ping() // nothing else arrives before the acknowledgement
+	p.puback(resent.PacketID)
+	waiting := p.read()
+	require.Equal(t, "waiting", waiting.TopicName)
+	require.False(t, waiting.FixedHeader.Dup)
+	p.puback(waiting.PacketID)
+	p.ping()
+	require.Zero(t, cl.State.Inflight.Len())
+}
+
+func TestDroppedPublishRestoresOnlyItsOwnSendQuota(t *testing.T) {
+	s := New(&Options{Logger: logger})
+	defer s.Close()
+	require.NoError(t, s.AddHook(new(DenyHook), nil))
+	cl := s.NewClient(nil, "test", "car", false)
+	inflight := cl.State.Inflight
+	pk := packets.Packet{ProtocolVersion: 5, FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 2}, PacketID: 1}
+	inflight.ResetSendQuota(2)
+	inflight.DecreaseSendQuota()
+
+	pk.Expiry = -1 // still waiting for quota
+	inflight.Set(pk)
+	require.False(t, cl.canReplay(pk))
+	require.Equal(t, int32(1), inflight.sendQuota)
+
+	pk.Expiry = 1 // sent
+	inflight.Set(pk)
+	require.False(t, cl.canReplay(pk))
+	require.Equal(t, int32(2), inflight.sendQuota)
+
+	inflight.DecreaseSendQuota()
+	inflight.Set(pk)
+	require.Len(t, cl.ClearExpiredInflights(2, 0), 1)
+	require.Equal(t, int32(2), inflight.sendQuota)
+
+	inflight.DecreaseSendQuota()
+	inflight.Set(pk)
+	require.NoError(t, s.processPubrec(cl, packets.Packet{PacketID: 1, ReasonCode: packets.ErrNotAuthorized.Code}))
+	require.Equal(t, int32(2), inflight.sendQuota)
+}
+
 // refuseHook refuses connections, publishes, or writes to one topic.
 type refuseHook struct {
 	HookBase

@@ -149,6 +149,38 @@ func (i *Inflight) IncreaseSendQuota() {
 	}
 }
 
+// takeSendQuota takes one send quota. It returns false if the client set a
+// Receive Maximum and all of it is in use.
+func (i *Inflight) takeSendQuota() bool {
+	for {
+		n := atomic.LoadInt32(&i.sendQuota)
+		if n <= 0 {
+			return atomic.LoadInt32(&i.maximumSendQuota) == 0
+		}
+		if atomic.CompareAndSwapInt32(&i.sendQuota, n, n-1) {
+			return true
+		}
+	}
+}
+
+// holdsSendQuota reports whether an inflight packet is an outbound message that
+// has taken send quota. A publish still waiting for quota has a negative expiry.
+func holdsSendQuota(pk packets.Packet) bool {
+	return (pk.FixedHeader.Type == packets.Publish && pk.Expiry >= 0) || pk.FixedHeader.Type == packets.Pubrel
+}
+
+// reserveSendQuota takes send quota for the inherited messages that will be
+// resent, and marks the publishes that exceed it as waiting.
+func (i *Inflight) reserveSendQuota() {
+	for _, pk := range i.GetAll(false) {
+		if holdsSendQuota(pk) && !i.takeSendQuota() && pk.FixedHeader.Type == packets.Publish {
+			pk.Expiry = -1
+			pk.FixedHeader.Dup = true // it may have been sent before [MQTT-3.3.1-1]
+			i.Set(pk)
+		}
+	}
+}
+
 // ResetSendQuota resets the send quota to the maximum allowed value.
 func (i *Inflight) ResetSendQuota(n int32) {
 	atomic.StoreInt32(&i.sendQuota, n)

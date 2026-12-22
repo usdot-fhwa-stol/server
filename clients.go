@@ -311,9 +311,27 @@ func (cl *Client) canReplay(pk packets.Packet) bool {
 	if cl.State.Inflight.Delete(pk.PacketID) {
 		cl.ops.hooks.OnQosDropped(cl, pk)
 		atomic.AddInt64(&cl.ops.info.Inflight, -1)
-		cl.State.Inflight.IncreaseSendQuota()
+		if holdsSendQuota(pk) {
+			cl.State.Inflight.IncreaseSendQuota()
+		}
 	}
 	return false
+}
+
+// startDelayed takes send quota for a publish that was waiting for it. The
+// publish stays inflight until the client acknowledges it, so its real expiry
+// replaces the marker. It returns false if there is still no quota.
+func (cl *Client) startDelayed(pk *packets.Packet) bool {
+	if !cl.State.Inflight.takeSendQuota() {
+		return false
+	}
+	pk.Expiry = 0
+	if ttl := minimum(cl.ops.options.Capabilities.MaximumMessageExpiryInterval,
+		int64(pk.Properties.MessageExpiryInterval)); ttl > 0 {
+		pk.Expiry = pk.Created + ttl
+	}
+	cl.State.Inflight.Set(*pk)
+	return true
 }
 
 // ResendInflightMessages attempts to resend any pending inflight messages to connected clients.
@@ -326,11 +344,17 @@ func (cl *Client) ResendInflightMessages(force bool) error {
 		if !cl.canReplay(tk) {
 			continue
 		}
-		if tk.FixedHeader.Type == packets.Publish {
+		waiting := false
+		if tk.Expiry < 0 {
+			waiting = !cl.startDelayed(&tk)
+		} else if tk.FixedHeader.Type == packets.Publish {
 			tk.FixedHeader.Dup = true // [MQTT-3.3.1-1] [MQTT-3.3.1-3]
 		}
 
-		cl.ops.hooks.OnQosPublish(cl, tk, tk.Created, 0)
+		cl.ops.hooks.OnQosPublish(cl, tk, tk.Created, 0) // also stores it for the new owner of the session
+		if waiting {
+			continue
+		}
 		err := cl.WritePacket(tk)
 		if err != nil {
 			return err
@@ -371,6 +395,9 @@ func (cl *Client) ClearExpiredInflights(now, maximumExpiry int64) []uint16 {
 			if ok := cl.State.Inflight.Delete(tk.PacketID); ok {
 				cl.ops.hooks.OnQosDropped(cl, tk)
 				atomic.AddInt64(&cl.ops.info.Inflight, -1)
+				if holdsSendQuota(tk) {
+					cl.State.Inflight.IncreaseSendQuota()
+				}
 				deleted = append(deleted, tk.PacketID)
 			}
 		}

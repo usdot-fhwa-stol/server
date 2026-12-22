@@ -128,3 +128,11 @@ carries only an alias is authorized against its real topic. The alias is stored 
 if the publish is refused. The client doesn't know about a refusal at QoS 0 and may
 send only the alias next, which would otherwise mean an unknown alias or the previous
 topic. An unknown alias is a protocol error and disconnects the client.
+
+### 11. Send quota
+
+A publish held back by the client's Receive Maximum stays inflight after it is sent,
+until the client acknowledges it. Upstream forgot it at once and never restored the
+quota, so delivery stopped. Quota is restored only for messages that took it, also
+when the client refuses one in PUBREC or it expires. After a reconnect, resent
+messages count against the Receive Maximum and the rest wait.

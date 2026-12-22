@@ -1509,8 +1509,10 @@ func TestServerProcessPacketAndNextImmediate(t *testing.T) {
 	buf, err := io.ReadAll(r)
 	require.NoError(t, err)
 	require.Equal(t, packets.TPacketData[packets.Publish].Get(packets.TPublishQos1).RawBytes, buf)
-	require.Equal(t, int64(0), atomic.LoadInt64(&s.Info.Inflight))
+	require.Equal(t, int64(1), atomic.LoadInt64(&s.Info.Inflight)) // until the client acknowledges it
 	require.Equal(t, int32(4), cl.State.Inflight.sendQuota)
+	_, ok := cl.State.Inflight.NextImmediate()
+	require.False(t, ok)
 }
 
 func TestServerProcessPublishAckFailure(t *testing.T) {
