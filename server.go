@@ -1706,8 +1706,17 @@ func (s *Server) loadServerInfo(v system.Info) {
 func (s *Server) loadSubscriptions(v []storage.Subscription) {
 	for _, sub := range v {
 		cl, ok := s.Clients.Get(sub.Client)
+		if !ok {
+			cl = s.NewClient(nil, "", sub.Client, false)
+		}
 		if !ok || sub.Qos > packets.CodeGrantedQos2.Code {
-			continue // Older stores may contain orphaned or rejected filters.
+			// A crash leaves the filters of clean sessions behind, and older stores contain
+			// rejected ones. Delete them, or a later session with this ID gets them.
+			s.hooks.OnUnsubscribed(cl, packets.Packet{
+				FixedHeader: packets.FixedHeader{Type: packets.Unsubscribe},
+				Filters:     packets.Subscriptions{{Filter: sub.Filter}},
+			})
+			continue
 		}
 		sb := packets.Subscription{
 			Filter:            sub.Filter,
@@ -1768,6 +1777,8 @@ func (s *Server) loadInflight(v []storage.Message) {
 	for _, msg := range v {
 		if client, ok := s.Clients.Get(msg.Client); ok {
 			client.State.Inflight.Set(msg.ToPacket())
+		} else {
+			s.hooks.OnQosDropped(s.NewClient(nil, "", msg.Client, false), msg.ToPacket())
 		}
 	}
 }

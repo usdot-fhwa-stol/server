@@ -845,3 +845,26 @@ func TestGetSetDelKvErr(t *testing.T) {
 	err = h.delKv("testKey")
 	require.Error(t, err)
 }
+
+func TestOrphanedSessionStateIsDeletedAtRestore(t *testing.T) {
+	path := t.TempDir()
+	h := new(Hook)
+	h.SetOpts(logger, nil)
+	require.NoError(t, h.Init(&Options{Path: path}))
+	cl := &mqtt.Client{ID: "car"} // a clean session whose client record is gone after a crash
+	h.OnSubscribed(cl, packets.Packet{Filters: packets.Subscriptions{{Filter: "old/topic"}}}, []byte{0})
+	h.OnQosPublish(cl, packets.Packet{PacketID: 1, TopicName: "old/topic"}, 0, 0)
+	require.NoError(t, h.Stop())
+
+	s := mqtt.New(&mqtt.Options{Logger: logger})
+	h = new(Hook)
+	require.NoError(t, s.AddHook(h, &Options{Path: path}))
+	defer s.Close()
+	require.NoError(t, s.Serve())
+	subs, err := h.StoredSubscriptions()
+	require.NoError(t, err)
+	require.Empty(t, subs)
+	inflight, err := h.StoredInflightMessages()
+	require.NoError(t, err)
+	require.Empty(t, inflight)
+}

@@ -70,7 +70,9 @@ QoS 1 continues to use PUBACK.
 ### 7. Restore sessions and retained deadlines
 
 Pebble saves granted subscriptions, the session expiry flag and the disconnect
-time. Restore skips rejected filters and filters without a session. Older records
+time. Restore skips rejected filters, and filters and inflight messages without a
+session, and deletes them from the store. Otherwise a later session with the same
+client ID would get them at the next restart. Older records
 without a disconnect time start their offline timer at restore. The server
 recounts restored subscriptions, inflight packets and retained messages before
 expiring sessions. Retained messages keep their original publish time and use
