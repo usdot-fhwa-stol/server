@@ -33,6 +33,9 @@ const (
 	defaultSysTopicInterval int64 = 1       // the interval between $SYS topic publishes
 	LocalListener                 = "local"
 	InlineClientId                = "inline"
+
+	connectTimeout    = 10 * time.Second // how long a new connection may take to send its CONNECT packet
+	disconnectTimeout = time.Second      // how long a DISCONNECT write may block before the connection is closed anyway
 )
 
 var (
@@ -150,6 +153,10 @@ type Server struct {
 	Log          *slog.Logger         // minimal no-alloc logger
 	hooks        *Hooks               // hooks contains hooks for extra functionality such as auth and persistent storage
 	inlineClient *Client              // inlineClient is a special client used for inline subscriptions and inline Publish
+
+	connectingLock sync.Mutex           // guards connecting and closing
+	connecting     map[*Client]struct{} // connections which are not in Clients yet
+	closing        bool                 // the server accepts no more connections
 }
 
 // loop contains interval tickers for the system events loop.
@@ -201,6 +208,7 @@ func New(opts *Options) *Server {
 		hooks: &Hooks{
 			Log: opts.Logger,
 		},
+		connecting: map[*Client]struct{}{},
 	}
 
 	if s.Options.InlineClient {
@@ -411,15 +419,41 @@ func (s *Server) sessionLock(id string) *sync.Mutex {
 	return &s.sessions[byte(crc32.ChecksumIEEE([]byte(id)))]
 }
 
+// addConnecting tracks a connection until it is attached or fails, so that Close
+// can end it. It returns false if the server is closing.
+func (s *Server) addConnecting(cl *Client) bool {
+	s.connectingLock.Lock()
+	defer s.connectingLock.Unlock()
+	if s.closing {
+		return false
+	}
+	s.connecting[cl] = struct{}{}
+	s.Listeners.ClientsWg.Add(1)
+	return true
+}
+
+func (s *Server) removeConnecting(cl *Client) {
+	s.connectingLock.Lock()
+	defer s.connectingLock.Unlock()
+	delete(s.connecting, cl)
+}
+
 // attachClient validates an incoming client connection and if viable, attaches the client
 // to the server, performs session housekeeping, and reads incoming packets.
 func (s *Server) attachClient(cl *Client, listener string) error {
+	if !s.addConnecting(cl) {
+		cl.Stop(packets.ErrServerShuttingDown)
+		return packets.ErrServerShuttingDown
+	}
 	defer s.Listeners.ClientsWg.Done()
-	s.Listeners.ClientsWg.Add(1)
+	defer s.removeConnecting(cl)
 
 	go cl.WriteLoop()
 	defer cl.Stop(nil)
 
+	if cl.Net.Conn != nil {
+		_ = cl.Net.Conn.SetDeadline(time.Now().Add(connectTimeout)) // replaced below once the keepalive is known
+	}
 	pk, err := s.readConnectionPacket(cl)
 	if err != nil {
 		return fmt.Errorf("read connection: %w", err)
@@ -445,11 +479,14 @@ func (s *Server) attachClient(cl *Client, listener string) error {
 	}
 
 	err = s.hooks.OnConnect(cl, pk)
+	cl.refreshDeadline(cl.State.Keepalive)
 	if err != nil {
+		if code, ok := connackRefusal(err, cl.Properties.ProtocolVersion); ok {
+			_ = s.SendConnack(cl, code, false, nil) // the refusal matters more than a failed write
+		}
 		return err
 	}
 
-	cl.refreshDeadline(cl.State.Keepalive)
 	mu := s.sessionLock(cl.ID)
 	mu.Lock()
 	if !s.hooks.OnConnectAuthenticate(cl, pk) {
@@ -466,13 +503,47 @@ func (s *Server) attachClient(cl *Client, listener string) error {
 	defer atomic.AddInt64(&s.Info.ClientsConnected, -1)
 
 	s.hooks.OnSessionEstablish(cl, pk)
+	cl.State.attached = true
 
 	sessionPresent := s.inheritClientSession(pk, cl)
 	s.Clients.Add(cl)                // [MQTT-4.1.0-1]
+	s.removeConnecting(cl)           // Close now finds it in Clients
 	s.loop.willDelayed.Delete(cl.ID) // [MQTT-3.1.3-9]
 	mu.Unlock()
 
-	err = s.SendConnack(cl, code, sessionPresent, nil) // [MQTT-3.1.4-5] [MQTT-3.2.0-1] [MQTT-3.2.0-2] &[MQTT-3.14.0-1]
+	err = s.runSession(cl, pk, sessionPresent, mu)
+	cl.Stop(err)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if current, _ := s.Clients.Get(cl.ID); current != cl {
+		if cl.IsTakenOver() {
+			s.hooks.OnDisconnect(cl, packets.ErrSessionTakenOver, false)
+		}
+		return err // already discarded or replaced
+	}
+	s.Log.Debug("client disconnected", "error", err, "client", cl.ID, "remote", cl.Net.Remote, "listener", listener)
+
+	cause := err
+	if cause == nil && !errors.Is(cl.StopCause(), packets.CodeDisconnect) {
+		cause = cl.StopCause() // the server closed the connection between two reads
+	}
+	expire := (cl.Properties.ProtocolVersion == 5 && cl.Properties.Props.SessionExpiryInterval == 0) || (cl.Properties.ProtocolVersion < 5 && cl.Properties.Clean)
+	s.endConnection(cl, cause, expire)
+
+	if expire {
+		cl.ClearInflights()
+		s.UnsubscribeClient(cl)
+		s.Clients.Delete(cl.ID) // [MQTT-4.1.0-2] ![MQTT-3.1.2-23]
+	}
+
+	return err
+}
+
+// runSession acknowledges an attached client, resends its inflight messages and
+// reads its packets until the connection ends.
+func (s *Server) runSession(cl *Client, pk packets.Packet, sessionPresent bool, mu *sync.Mutex) error {
+	err := s.SendConnack(cl, packets.CodeSuccess, sessionPresent, nil) // [MQTT-3.1.4-5] [MQTT-3.2.0-1] [MQTT-3.2.0-2] &[MQTT-3.14.0-1]
 	if err != nil {
 		return fmt.Errorf("ack connection packet: %w", err)
 	}
@@ -492,33 +563,53 @@ func (s *Server) attachClient(cl *Client, listener string) error {
 	s.hooks.OnSessionEstablished(cl, pk)
 	mu.Unlock()
 
-	err = cl.Read(s.receivePacket)
-	mu.Lock()
-	defer mu.Unlock()
-	if current, _ := s.Clients.Get(cl.ID); current != cl {
-		if cl.IsTakenOver() {
-			s.hooks.OnDisconnect(cl, packets.ErrSessionTakenOver, false)
-		}
-		return err // already discarded or replaced
-	}
-	if err != nil {
-		s.sendLWT(cl)
-		cl.Stop(err)
-	} else {
-		cl.Properties.Will = Will{} // [MQTT-3.14.4-3] [MQTT-3.1.2-10]
-	}
-	s.Log.Debug("client disconnected", "error", err, "client", cl.ID, "remote", cl.Net.Remote, "listener", listener)
+	return cl.Read(s.receivePacket)
+}
 
-	expire := (cl.Properties.ProtocolVersion == 5 && cl.Properties.Props.SessionExpiryInterval == 0) || (cl.Properties.ProtocolVersion < 5 && cl.Properties.Clean)
+// endConnection settles the Will and calls OnDisconnect for a closed connection.
+// The reader and a session discard can both get here, so only the first call has
+// an effect. The caller holds the session lock.
+func (s *Server) endConnection(cl *Client, err error, expire bool) {
+	if !cl.State.attached {
+		return
+	}
+	cl.State.attached = false
+	s.settleWill(cl)
 	s.hooks.OnDisconnect(cl, err, expire)
+}
 
-	if expire && !cl.IsTakenOver() {
-		cl.ClearInflights()
-		s.UnsubscribeClient(cl)
-		s.Clients.Delete(cl.ID) // [MQTT-4.1.0-2] ![MQTT-3.1.2-23]
+// settleWill sends the Will of a closed connection, or starts its delay. A normal
+// DISCONNECT from the client and an administrative disconnect cancel it.
+func (s *Server) settleWill(cl *Client) {
+	cause := cl.StopCause()
+	if errors.Is(cause, packets.CodeDisconnect) || errors.Is(cause, packets.ErrAdministrativeAction) {
+		cl.Properties.Will = Will{} // [MQTT-3.14.4-3] [MQTT-3.1.2-10]
+		return
 	}
+	s.sendLWT(cl)
+}
 
-	return err
+// connackRefusal returns the CONNACK code for an error from OnConnect. It returns
+// false if the error is no refusal code, and the connection closes without a reply.
+func connackRefusal(err error, version byte) (packets.Code, bool) {
+	var code packets.Code
+	if !errors.As(err, &code) {
+		return code, false
+	}
+	if version >= 5 {
+		return code, code.Code >= packets.ErrUnspecifiedError.Code
+	}
+	if code.Code < packets.ErrUnspecifiedError.Code { // MQTT 3 has only the return codes 1 to 5
+		return code, code.Code >= packets.Err3UnsupportedProtocolVersion.Code && code.Code <= packets.Err3NotAuthorized.Code
+	}
+	if v3code, ok := packets.V5CodesToV3[code]; ok {
+		return v3code, true
+	}
+	switch code {
+	case packets.ErrServerBusy, packets.ErrServerShuttingDown, packets.ErrConnectionRateExceeded:
+		return packets.Err3ServerUnavailable, true
+	}
+	return packets.Err3NotAuthorized, true
 }
 
 // readConnectionPacket reads the first incoming header for a connection, and if
@@ -588,8 +679,12 @@ func (s *Server) validateConnect(cl *Client, pk packets.Packet) packets.Code {
 // session is abandoned.
 func (s *Server) inheritClientSession(pk packets.Packet, cl *Client) bool {
 	if existing, ok := s.Clients.Get(cl.ID); ok {
-		_ = s.DisconnectClient(existing, packets.ErrSessionTakenOver)                                   // [MQTT-3.1.4-3]
+		_ = s.DisconnectClient(existing, packets.ErrSessionTakenOver) // [MQTT-3.1.4-3]
+		if existing.State.attached {
+			s.settleWill(existing) // [MQTT-3.1.2-8]; its reader can no longer do this once it is replaced
+		}
 		if pk.Connect.Clean || (existing.Properties.Clean && existing.Properties.ProtocolVersion < 5) { // [MQTT-3.1.2-4] [MQTT-3.1.4-4]
+			s.sendPendingWill(cl.ID, time.Now().Unix(), true) // the old session ends here, and with it the Will delay
 			s.UnsubscribeClient(existing)
 			existing.ClearInflights()
 			existing.State.isTakenOver.Store(true) // only set isTakenOver after unsubscribe has occurred
@@ -1452,9 +1547,11 @@ func (s *Server) processDisconnect(cl *Client, pk packets.Packet) error {
 	return nil
 }
 
-// DiscardSession removes the specified session from memory and all storage
-// hooks. A reconnect that replaced cl must survive a late administrative delete.
+// DiscardSession closes the client's connection if it is open, cancels its Will and
+// removes the session from memory and all storage hooks. A reconnect that replaced
+// cl must survive a late administrative delete.
 func (s *Server) DiscardSession(cl *Client) {
+	cl.Stop(packets.ErrAdministrativeAction)
 	s.discardSession(cl, 0)
 }
 
@@ -1466,6 +1563,7 @@ func (s *Server) discardSession(cl *Client, expiredAt int64) {
 	if current, _ := s.Clients.Get(cl.ID); current != cl {
 		return
 	}
+	s.endConnection(cl, cl.StopCause(), true) // the reader may still be waiting for the session lock
 	if expiredAt != 0 {
 		s.sendPendingWill(cl.ID, expiredAt, true)
 	} else {
@@ -1478,6 +1576,7 @@ func (s *Server) discardSession(cl *Client, expiredAt int64) {
 }
 
 // DisconnectClient sends a Disconnect packet to a client and then closes the client connection.
+// A client which has stopped reading can't delay this for longer than disconnectTimeout.
 func (s *Server) DisconnectClient(cl *Client, code packets.Code) error {
 	out := packets.Packet{
 		FixedHeader: packets.FixedHeader{
@@ -1493,7 +1592,11 @@ func (s *Server) DisconnectClient(cl *Client, code packets.Code) error {
 
 	// We already have a code we are using to disconnect the client, so we are not
 	// interested if the write packet fails due to a closed connection (as we are closing it).
+	// Closing the connection is what releases a blocked write: a write deadline would be
+	// reset by the websocket library and by the client's own reader.
+	timer := time.AfterFunc(disconnectTimeout, func() { cl.Stop(code) })
 	err := cl.WritePacket(out)
+	timer.Stop()
 	if !s.Options.Capabilities.Compatibilities.PassiveClientDisconnect {
 		cl.Stop(code)
 		if code.Code >= packets.ErrUnspecifiedError.Code {
@@ -1563,6 +1666,7 @@ func (s *Server) publishSysTopics() {
 func (s *Server) Close() error {
 	close(s.done)
 	s.Log.Info("gracefully stopping server")
+	s.closeConnecting()
 	s.Listeners.CloseAll(s.closeListenerClients)
 	s.hooks.OnStopped()
 	s.hooks.Stop()
@@ -1571,12 +1675,28 @@ func (s *Server) Close() error {
 	return nil
 }
 
-// closeListenerClients closes all clients on the specified listener.
-func (s *Server) closeListenerClients(listener string) {
-	clients := s.Clients.GetByListener(listener)
-	for _, cl := range clients {
-		_ = s.DisconnectClient(cl, packets.ErrServerShuttingDown)
+// closeConnecting refuses new connections and closes those not attached yet.
+func (s *Server) closeConnecting() {
+	s.connectingLock.Lock()
+	defer s.connectingLock.Unlock()
+	s.closing = true
+	for cl := range s.connecting {
+		cl.Stop(packets.ErrServerShuttingDown)
 	}
+}
+
+// closeListenerClients closes all clients on the specified listener. It doesn't wait
+// for them one by one, because each stalled client takes the full disconnectTimeout.
+func (s *Server) closeListenerClients(listener string) {
+	var wg sync.WaitGroup
+	for _, cl := range s.Clients.GetByListener(listener) {
+		wg.Add(1)
+		go func(cl *Client) {
+			defer wg.Done()
+			_ = s.DisconnectClient(cl, packets.ErrServerShuttingDown)
+		}(cl)
+	}
+	wg.Wait()
 }
 
 // sendLWT issues an LWT message to a topic when a client disconnects.

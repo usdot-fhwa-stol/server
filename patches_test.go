@@ -3,13 +3,22 @@
 package mqtt
 
 import (
+	"crypto/tls"
+	"fmt"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 	"github.com/usdot-fhwa-stol/server/v2/hooks/storage"
+	"github.com/usdot-fhwa-stol/server/v2/listeners"
 	"github.com/usdot-fhwa-stol/server/v2/packets"
 )
 
@@ -310,4 +319,565 @@ func TestRetainedReplacementSurvivesConcurrentExpiry(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, []byte("new"), current.Payload)
 	require.False(t, s.DeleteRetained(pk.TopicName, func(p packets.Packet) bool { return p.Created == 1 }))
+}
+
+// testPeer is the remote end of a client connection. It reuses Client to encode
+// and decode packets, and reads only when a test asks it to.
+type testPeer struct {
+	*Client
+	t    *testing.T
+	done chan error // the result of EstablishConnection
+}
+
+// newPeerServer returns a server which closes after the test's peers have closed.
+func newPeerServer(t *testing.T) *Server {
+	s := newServer()
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
+func dialPeer(t *testing.T, s *Server, version byte) *testPeer {
+	local, remote := net.Pipe()
+	p := &testPeer{Client: New(&Options{Logger: logger}).NewClient(remote, "peer", "peer", false), t: t, done: make(chan error, 1)}
+	p.Properties.ProtocolVersion = version
+	t.Cleanup(func() { p.Stop(nil) })
+	go func() { p.done <- s.EstablishConnection("test", local) }()
+	return p
+}
+
+func connectPacket(id string, change func(*packets.Packet)) packets.Packet {
+	pk := packets.Packet{
+		FixedHeader: packets.FixedHeader{Type: packets.Connect},
+		Connect:     packets.ConnectParams{ProtocolName: []byte("MQTT"), ClientIdentifier: id},
+	}
+	if change != nil {
+		change(&pk)
+	}
+	return pk
+}
+
+// connectPeer attaches a client with this ID and returns its remote end.
+func connectPeer(t *testing.T, s *Server, version byte, id string, change func(*packets.Packet)) *testPeer {
+	p := dialPeer(t, s, version)
+	p.send(connectPacket(id, change))
+	ack := p.read()
+	require.Equal(t, packets.Connack, ack.FixedHeader.Type)
+	require.Zero(t, ack.ReasonCode)
+	return p
+}
+
+func (p *testPeer) send(pk packets.Packet) {
+	require.NoError(p.t, p.WritePacket(pk))
+}
+
+func (p *testPeer) read() packets.Packet {
+	require.NoError(p.t, p.Net.Conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	fh := new(packets.FixedHeader)
+	require.NoError(p.t, p.ReadFixedHeader(fh))
+	pk, err := p.ReadPacket(fh)
+	require.NoError(p.t, err)
+	return pk
+}
+
+// drain reads until the server closes the connection.
+func (p *testPeer) drain() { _, _ = io.Copy(io.Discard, p.Net.bconn) }
+
+func (p *testPeer) ping() {
+	p.send(packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Pingreq}})
+	require.Equal(p.t, packets.Pingresp, p.read().FixedHeader.Type)
+}
+
+func (p *testPeer) puback(id uint16) {
+	p.send(packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Puback}, PacketID: id})
+}
+
+func within(t *testing.T, limit time.Duration, what string, f func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() { defer close(done); f() }()
+	select {
+	case <-done:
+	case <-time.After(limit):
+		require.FailNow(t, what+" did not finish in time")
+	}
+}
+
+func waitErr(t *testing.T, done chan error) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the connection did not end")
+		return nil
+	}
+}
+
+// sessionHook records the session callbacks of each connection.
+type sessionHook struct {
+	HookBase
+	sync.Mutex
+	established []*Client
+	ended       map[*Client]int
+	causes      []error
+	wills       int
+	expired     int
+}
+
+func addSessionHook(t *testing.T, s *Server) *sessionHook {
+	h := &sessionHook{ended: map[*Client]int{}}
+	require.NoError(t, s.AddHook(h, nil))
+	return h
+}
+
+func (h *sessionHook) ID() string { return "session-hook" }
+
+func (h *sessionHook) Provides(b byte) bool {
+	return b == OnSessionEstablish || b == OnDisconnect || b == OnWillSent || b == OnClientExpired
+}
+
+func (h *sessionHook) OnSessionEstablish(cl *Client, _ packets.Packet) {
+	h.Lock()
+	defer h.Unlock()
+	h.established = append(h.established, cl)
+}
+
+func (h *sessionHook) OnDisconnect(cl *Client, err error, _ bool) {
+	h.Lock()
+	defer h.Unlock()
+	h.ended[cl]++
+	h.causes = append(h.causes, err)
+}
+
+func (h *sessionHook) OnWillSent(*Client, packets.Packet) {
+	h.Lock()
+	defer h.Unlock()
+	h.wills++
+}
+
+func (h *sessionHook) OnClientExpired(*Client) {
+	h.Lock()
+	defer h.Unlock()
+	h.expired++
+}
+
+func (h *sessionHook) willsSent() int {
+	h.Lock()
+	defer h.Unlock()
+	return h.wills
+}
+
+// requireEndedOnce checks that every connection which reached OnSessionEstablish
+// got exactly one OnDisconnect.
+func (h *sessionHook) requireEndedOnce(t *testing.T, connections int) {
+	t.Helper()
+	h.Lock()
+	defer h.Unlock()
+	require.Len(t, h.established, connections)
+	require.Len(t, h.ended, connections)
+	for _, cl := range h.established {
+		require.Equal(t, 1, h.ended[cl])
+	}
+}
+
+func withWill(clean bool, delay, expiry uint32) func(*packets.Packet) {
+	return func(pk *packets.Packet) {
+		pk.Connect.Clean = clean
+		pk.Connect.WillFlag = true
+		pk.Connect.WillTopic = "status"
+		pk.Connect.WillPayload = []byte("offline")
+		pk.Connect.WillProperties.WillDelayInterval = delay
+		pk.Properties.SessionExpiryInterval = expiry
+		pk.Properties.SessionExpiryIntervalFlag = expiry > 0
+	}
+}
+
+// stallPeer subscribes a client that then stops reading, and waits until the
+// server is blocked while writing to it.
+func stallPeer(t *testing.T, s *Server, id string, qos byte) *Client {
+	connectPeer(t, s, 5, id, nil)
+	cl, ok := s.Clients.Get(id)
+	require.True(t, ok)
+	s.Topics.Subscribe(id, packets.Subscription{Filter: "stall/" + id, Qos: qos})
+	s.publishToSubscribers(packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: qos}, TopicName: "stall/" + id})
+	require.Eventually(t, func() bool {
+		if cl.TryLock() {
+			cl.Unlock()
+			return false
+		}
+		return true
+	}, 5*time.Second, time.Millisecond)
+	return cl
+}
+
+func TestStalledClientDoesNotBlockItsSessionStripe(t *testing.T) {
+	s := newPeerServer(t)
+	stalled := stallPeer(t, s, "car", 0)
+
+	other := ""
+	for i := 0; other == ""; i++ {
+		if id := "truck" + strconv.Itoa(i); s.sessionLock(id) == s.sessionLock("car") {
+			other = id
+		}
+	}
+	within(t, 4*time.Second, "takeover", func() { connectPeer(t, s, 5, "car", nil) })
+	within(t, 4*time.Second, "unrelated connect", func() { connectPeer(t, s, 5, other, nil) })
+	within(t, 4*time.Second, "expiry sweep", func() { s.clearExpiredClients(time.Now().Unix()) })
+	require.True(t, stalled.Closed())
+	require.ErrorIs(t, stalled.StopCause(), packets.ErrSessionTakenOver)
+}
+
+func TestStalledSubscriberDoesNotBlockPublishers(t *testing.T) {
+	s := newPeerServer(t)
+	stallPeer(t, s, "car", 1)
+	within(t, time.Second/2, "publish", func() {
+		s.publishToSubscribers(packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1}, TopicName: "stall/car"})
+	})
+}
+
+func TestCloseWithStalledClients(t *testing.T) {
+	s := newServer()
+	require.NoError(t, s.AddListener(listeners.NewMockListener("test", "")))
+	require.NoError(t, s.Serve())
+	for i := 0; i < 5; i++ {
+		stallPeer(t, s, "car"+strconv.Itoa(i), 0)
+	}
+	within(t, 3*time.Second, "Close", func() { _ = s.Close() })
+}
+
+func TestPassiveDisconnectKeepsConnectionUsable(t *testing.T) {
+	s := newPeerServer(t)
+	s.Options.Capabilities.Compatibilities.PassiveClientDisconnect = true
+	p := connectPeer(t, s, 5, "car", nil)
+	cl, _ := s.Clients.Get("car")
+	go func() { _ = s.DisconnectClient(cl, packets.ErrAdministrativeAction) }()
+	require.Equal(t, packets.Disconnect, p.read().FixedHeader.Type)
+	time.Sleep(disconnectTimeout + 100*time.Millisecond)
+	require.False(t, cl.Closed())
+	p.ping()
+}
+
+func TestDisconnectIsFlushedWithQueuedMessages(t *testing.T) {
+	s := newPeerServer(t)
+	local, remote := net.Pipe()
+	defer remote.Close()
+	cl := s.NewClient(local, "test", "car", false) // without a write loop, so the queue stays full
+	cl.State.outbound <- &packets.Packet{}
+	go func() { _ = s.DisconnectClient(cl, packets.CodeDisconnect) }()
+	buf, err := io.ReadAll(remote)
+	require.NoError(t, err)
+	require.Equal(t, packets.TPacketData[packets.Disconnect].Get(packets.TDisconnect).RawBytes, buf)
+}
+
+// deadlineConn records deadlines and shortens them for tests.
+type deadlineConn struct {
+	net.Conn
+	sync.Mutex
+	limit time.Duration
+	set   []time.Duration // zero means cleared
+}
+
+func (c *deadlineConn) SetDeadline(at time.Time) error {
+	c.Lock()
+	defer c.Unlock()
+	if at.IsZero() {
+		c.set = append(c.set, 0)
+		return c.Conn.SetDeadline(at)
+	}
+	c.set = append(c.set, time.Until(at))
+	return c.Conn.SetDeadline(time.Now().Add(c.limit))
+}
+
+func TestConnectDeadline(t *testing.T) {
+	s := newPeerServer(t)
+
+	local, remote := net.Pipe()
+	defer remote.Close()
+	silent := &deadlineConn{Conn: local, limit: 10 * time.Millisecond}
+	done := make(chan error, 1)
+	go func() { done <- s.EstablishConnection("test", silent) }()
+	require.ErrorIs(t, waitErr(t, done), os.ErrDeadlineExceeded)
+	require.Len(t, silent.set, 1)
+	require.InDelta(t, connectTimeout, silent.set[0], float64(time.Second))
+
+	// Keepalive 0 means no deadline once the client has connected.
+	local, remote = net.Pipe()
+	conn := &deadlineConn{Conn: local, limit: time.Minute}
+	go func() { done <- s.EstablishConnection("test", conn) }()
+	p := &testPeer{Client: s.NewClient(remote, "peer", "peer", false), t: t}
+	defer p.Stop(nil)
+	p.send(connectPacket("car", func(pk *packets.Packet) { pk.Connect.Clean = true }))
+	require.Equal(t, packets.Connack, p.read().FixedHeader.Type)
+	p.ping()
+	conn.Lock()
+	defer conn.Unlock()
+	require.Zero(t, conn.set[len(conn.set)-1])
+}
+
+func TestCloseEndsConnectionsWithoutConnect(t *testing.T) {
+	dialTCP := func(address string) (net.Conn, error) { return net.Dial("tcp", address) }
+	netListener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	probe, err := net.Listen("tcp", "127.0.0.1:0") // the websocket listener doesn't report the port it gets
+	require.NoError(t, err)
+	freeAddress := probe.Addr().String()
+	require.NoError(t, probe.Close())
+	noCertificate := &tls.Config{GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+		return nil, errTestHook // the test never starts a handshake
+	}}
+	dir, err := os.MkdirTemp("", "mqtt") // t.TempDir can exceed the socket path limit
+	require.NoError(t, err)
+	defer os.RemoveAll(dir)
+
+	tt := map[string]struct {
+		listener listeners.Listener
+		dial     func(address string) (net.Conn, error)
+	}{
+		"tcp": {listeners.NewTCP(listeners.Config{ID: "l", Address: "127.0.0.1:0"}), dialTCP},
+		"tls": {listeners.NewTCP(listeners.Config{ID: "l", Address: "127.0.0.1:0", TLSConfig: noCertificate}), dialTCP},
+		"net": {listeners.NewNet("l", netListener), dialTCP},
+		"unix": {listeners.NewUnixSock(listeners.Config{ID: "l", Address: filepath.Join(dir, "s")}), func(address string) (net.Conn, error) {
+			return net.Dial("unix", address)
+		}},
+		"ws": {listeners.NewWebsocket(listeners.Config{ID: "l", Address: freeAddress}), func(address string) (net.Conn, error) {
+			c, _, err := websocket.DefaultDialer.Dial("ws://"+address, nil)
+			if err != nil {
+				return nil, err
+			}
+			return c.UnderlyingConn(), nil
+		}},
+	}
+	for name, tx := range tt {
+		t.Run(name, func(t *testing.T) {
+			s := newServer()
+			require.NoError(t, s.AddListener(tx.listener))
+			require.NoError(t, s.Serve())
+			var conn net.Conn
+			require.Eventually(t, func() bool {
+				c, err := tx.dial(tx.listener.Address())
+				conn = c
+				return err == nil
+			}, 5*time.Second, 10*time.Millisecond)
+			defer conn.Close()
+			require.Eventually(t, func() bool {
+				s.connectingLock.Lock()
+				defer s.connectingLock.Unlock()
+				return len(s.connecting) == 1
+			}, 5*time.Second, time.Millisecond)
+			within(t, 3*time.Second, "Close", func() { _ = s.Close() })
+			require.ErrorIs(t, s.EstablishConnection("l", conn), packets.ErrServerShuttingDown)
+		})
+	}
+}
+
+func TestWillOnTakeover(t *testing.T) {
+	tt := []struct {
+		name     string
+		version  byte
+		clean    bool   // of the new connection
+		delay    uint32 // of the old connection
+		expiry   uint32
+		offline  bool // the old connection is lost before the new one opens
+		expected int
+	}{
+		{name: "v3 resumed", version: 4, expected: 1},
+		{name: "v3 clean", version: 4, clean: true, expected: 1},
+		{name: "v5 resumed", version: 5, expiry: 30, expected: 1},
+		{name: "v5 clean", version: 5, clean: true, expiry: 30, expected: 1},
+		{name: "v5 delayed, resumed", version: 5, delay: 10, expiry: 30},
+		{name: "v5 delayed, clean", version: 5, clean: true, delay: 10, expiry: 30, expected: 1},
+		{name: "v5 delayed, no session expiry", version: 5, delay: 10, expected: 1},
+		{name: "v5 delayed, offline, resumed", version: 5, delay: 10, expiry: 30, offline: true},
+		{name: "v5 delayed, offline, clean", version: 5, clean: true, delay: 10, expiry: 30, offline: true, expected: 1},
+	}
+	for _, tx := range tt {
+		t.Run(tx.name, func(t *testing.T) {
+			s := newPeerServer(t)
+			h := addSessionHook(t, s)
+			watcher := connectPeer(t, s, 4, "watcher", nil)
+			s.Topics.Subscribe("watcher", packets.Subscription{Filter: "status"})
+
+			first := connectPeer(t, s, tx.version, "car", withWill(false, tx.delay, tx.expiry))
+			if tx.offline {
+				first.Stop(nil)
+				waitErr(t, first.done)
+				require.Zero(t, h.willsSent())
+			} else {
+				go first.drain()
+			}
+			connectPeer(t, s, tx.version, "car", func(pk *packets.Packet) { pk.Connect.Clean = tx.clean })
+			if !tx.offline {
+				waitErr(t, first.done)
+			}
+			s.sendDelayedLWT(time.Now().Unix() + 60)
+			require.Equal(t, tx.expected, h.willsSent())
+			if tx.expected > 0 {
+				require.Equal(t, "offline", string(watcher.read().Payload))
+			}
+			h.Lock()
+			defer h.Unlock()
+			require.Equal(t, 1, h.ended[h.established[1]])
+		})
+	}
+}
+
+func TestWillAfterDisconnect(t *testing.T) {
+	s := newPeerServer(t)
+	h := addSessionHook(t, s)
+	p := connectPeer(t, s, 5, "car", withWill(false, 0, 30))
+	go p.drain()
+	cl, _ := s.Clients.Get("car")
+	_ = s.DisconnectClient(cl, packets.ErrNotAuthorized)
+	waitErr(t, p.done)
+	require.Equal(t, 1, h.willsSent())
+
+	p = connectPeer(t, s, 5, "car", withWill(false, 0, 30))
+	p.send(packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Disconnect}})
+	require.NoError(t, waitErr(t, p.done))
+	require.Equal(t, 1, h.willsSent())
+	require.NoError(t, h.causes[1])
+	h.requireEndedOnce(t, 2)
+}
+
+func TestDiscardSession(t *testing.T) {
+	for _, disconnectFirst := range []bool{true, false} {
+		s := newPeerServer(t)
+		h := addSessionHook(t, s)
+		const connections = 100
+		for i := 0; i < connections; i++ { // the reader and the discard race for the session lock
+			p := connectPeer(t, s, 5, "car", withWill(false, 0, 30))
+			go p.drain()
+			cl, _ := s.Clients.Get("car")
+			if disconnectFirst {
+				_ = s.DisconnectClient(cl, packets.ErrAdministrativeAction)
+			}
+			s.DiscardSession(cl)
+			waitErr(t, p.done)
+			require.True(t, cl.Closed())
+			require.Zero(t, s.Clients.Len())
+		}
+		require.Zero(t, h.willsSent())
+		require.Equal(t, connections, h.expired)
+		h.requireEndedOnce(t, connections)
+
+		// A late discard must not touch the connection that replaced the client.
+		p := connectPeer(t, s, 5, "car", nil)
+		s.DiscardSession(h.established[0])
+		p.ping()
+		require.Equal(t, 1, s.Clients.Len())
+	}
+}
+
+func TestOnDisconnectWhenReplacedBeforeEstablished(t *testing.T) {
+	s := newPeerServer(t)
+	h := addSessionHook(t, s)
+	first := dialPeer(t, s, 5)
+	first.send(connectPacket("car", nil)) // never reads its CONNACK
+	require.Eventually(t, func() bool { return s.Clients.Len() == 1 }, 5*time.Second, time.Millisecond)
+	second := connectPeer(t, s, 5, "car", nil)
+	waitErr(t, first.done)
+	second.Stop(nil)
+	waitErr(t, second.done)
+	h.requireEndedOnce(t, 2)
+}
+
+func TestOnDisconnectAfterFailedConnack(t *testing.T) {
+	s := newPeerServer(t)
+	h := addSessionHook(t, s)
+	p := dialPeer(t, s, 4)
+	p.send(connectPacket("car", func(pk *packets.Packet) { pk.Connect.Clean = true }))
+	p.Stop(nil)
+	require.Error(t, waitErr(t, p.done))
+	h.requireEndedOnce(t, 1)
+	require.Zero(t, s.Clients.Len())
+}
+
+func TestConcurrentTakeovers(t *testing.T) {
+	s := newPeerServer(t)
+	h := addSessionHook(t, s)
+	const connections = 50
+	peers := make([]*testPeer, connections)
+	for i := range peers {
+		peers[i] = dialPeer(t, s, 5)
+		go func(p *testPeer) {
+			if p.WritePacket(connectPacket("car", withWill(false, 0, 30))) == nil {
+				p.drain()
+			}
+		}(peers[i])
+	}
+	require.Eventually(t, func() bool {
+		h.Lock()
+		defer h.Unlock()
+		return len(h.ended) == connections-1
+	}, 10*time.Second, time.Millisecond)
+	require.Equal(t, 1, s.Clients.Len())
+	cl, _ := s.Clients.Get("car")
+	require.False(t, cl.Closed())
+	require.Equal(t, connections-1, h.willsSent())
+	cl.Stop(nil)
+	for _, p := range peers {
+		waitErr(t, p.done)
+	}
+	h.requireEndedOnce(t, connections)
+}
+
+// refuseHook refuses connections, publishes, or writes to one topic.
+type refuseHook struct {
+	HookBase
+	connect, publish error
+	denied           atomic.Value
+}
+
+func (h *refuseHook) ID() string { return "refuse-hook" }
+
+func (h *refuseHook) Provides(b byte) bool {
+	return b == OnConnect || b == OnPublish || b == OnConnectAuthenticate || b == OnACLCheck
+}
+
+func (h *refuseHook) OnConnect(*Client, packets.Packet) error { return h.connect }
+
+func (h *refuseHook) OnConnectAuthenticate(*Client, packets.Packet) bool { return true }
+
+func (h *refuseHook) OnACLCheck(_ *Client, topic string, write bool) bool {
+	return !write || h.denied.Load() != topic
+}
+
+func (h *refuseHook) OnPublish(_ *Client, pk packets.Packet) (packets.Packet, error) {
+	return pk, h.publish
+}
+
+func TestOnConnectErrorSendsConnack(t *testing.T) {
+	const none = 0xFF
+	tt := []struct {
+		err    error
+		v3, v5 byte
+	}{
+		{packets.ErrTopicNameInvalid, 5, 0x90},
+		{fmt.Errorf("will: %w", packets.ErrTopicNameInvalid), 5, 0x90},
+		{packets.ErrServerUnavailable, 3, 0x88},
+		{packets.ErrServerBusy, 3, 0x89},
+		{packets.ErrClientIdentifierNotValid, 2, 0x85},
+		{packets.Err3NotAuthorized, 5, none},
+		{packets.CodeSuccess, none, none},
+		{errTestHook, none, none},
+	}
+	for _, tx := range tt {
+		for version, expected := range map[byte]byte{4: tx.v3, 5: tx.v5} {
+			t.Run(fmt.Sprintf("%v v%d", tx.err, version), func(t *testing.T) {
+				s := newPeerServer(t)
+				require.NoError(t, s.AddHook(&refuseHook{connect: tx.err}, nil))
+				p := dialPeer(t, s, version)
+				p.send(connectPacket("car", nil))
+				if expected != none {
+					ack := p.read()
+					require.Equal(t, packets.Connack, ack.FixedHeader.Type)
+					require.Equal(t, expected, ack.ReasonCode)
+				}
+				rest, err := io.ReadAll(p.Net.bconn)
+				require.NoError(t, err)
+				require.Empty(t, rest)
+				require.ErrorIs(t, waitErr(t, p.done), tx.err)
+			})
+		}
+	}
 }

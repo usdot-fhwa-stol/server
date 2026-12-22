@@ -227,6 +227,7 @@ func (h *Hooks) OnStopped() {
 }
 
 // OnConnect is called when a new client connects, and may return a packets.Code as an error to halt the connection.
+// The client gets a CONNACK with that code, or with the closest MQTT 3 return code.
 func (h *Hooks) OnConnect(cl *Client, pk packets.Packet) error {
 	for _, hook := range h.GetAll() {
 		if hook.Provides(OnConnect) {
@@ -258,7 +259,7 @@ func (h *Hooks) OnSessionEstablished(cl *Client, pk packets.Packet) {
 	}
 }
 
-// OnDisconnect is called when a client is disconnected for any reason.
+// OnDisconnect is called once for each connection that reached OnSessionEstablish, when it ends for any reason.
 func (h *Hooks) OnDisconnect(cl *Client, err error, expire bool) {
 	for _, hook := range h.GetAll() {
 		if hook.Provides(OnDisconnect) {

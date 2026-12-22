@@ -49,11 +49,24 @@ patch reads the field through a small `retained()` method that takes the lock.
 ### 4. Session ownership and delivery permissions
 
 The server serializes authentication and session attachment for each client ID.
-The broker checks ownership during login. Session discard runs storage cleanup
-and cannot delete a newer connection. The Pebble hook ignores late disconnects
-from replaced clients. Will delivery checks publish permissions, including after
-a delay. Inflight and quota-delayed publishes keep their full topic and pass a
-fresh read check before replay. The replay tests install explicit ACL hooks.
+The broker checks ownership during login. Session discard runs storage cleanup and
+cannot delete a newer connection. It also closes the connection if it is still open.
+The Pebble hook ignores late disconnects from replaced clients. Will delivery checks
+publish permissions, including after a delay. Inflight and quota-delayed publishes
+keep their full topic and pass a fresh read check before replay. The replay tests
+install explicit ACL hooks.
+
+`OnDisconnect` runs exactly once for each connection that reached
+`OnSessionEstablish`, including one that is discarded, replaced before it is
+established, or fails while its CONNACK is written. The Will is settled at the same
+time, under the session lock:
+
+- A normal DISCONNECT from the client cancels it. So does `DiscardSession`, and any
+  disconnect with the reason `ErrAdministrativeAction`.
+- Every other end of the connection publishes it, including a disconnect by the
+  server and a takeover by a new connection with the same client ID.
+- A delayed Will is cancelled if the new connection resumes the session. If the new
+  connection starts clean, the old session ends and the Will is published at once.
 
 ### 5. Retained writes and delivery
 
@@ -62,10 +75,14 @@ The broker uses this to check a deadline before deleting a message. The server
 calls `OnRetainPublished` only after enqueueing a retained message, including
 live delivery. This lets the regional branch track delivery per connection.
 
-### 6. MQTT 5 rejection acknowledgements
+### 6. Refused publishes and connections
 
 A publish hook rejecting a QoS 2 message returns its reason in PUBREC.
 QoS 1 continues to use PUBACK.
+
+If `OnConnect` returns a `packets.Code` of 0x80 or higher, the client gets a CONNACK
+with that code before the connection closes. MQTT 3 clients get the matching return
+code, or 5 (not authorized) if there is none. Upstream closes without a reply.
 
 ### 7. Restore sessions and retained deadlines
 
@@ -85,3 +102,15 @@ decrements the inflight count and notifies storage. Natural session expiry sends
 a pending Will under the session lock. The Will delay ends at publication, when
 the retained lifetime begins. The publish denial test waits for disconnect
 processing to finish before checking the client state.
+
+### 9. Stalled and silent connections
+
+`DisconnectClient` closes the connection if the DISCONNECT packet can't be written
+within 1 second. Closing also releases a write that is already blocked. The packet is
+flushed even when other messages are queued. `Close` disconnects the clients of a
+listener in parallel. Packet IDs have their own lock, so publishing to a client whose
+connection is blocked doesn't block the publisher.
+
+A new connection has 10 seconds to send CONNECT, including the TLS handshake. After
+that the keepalive deadline applies, or none if the keepalive is 0. `Close` also ends
+connections that have not finished connecting and refuses new ones.
