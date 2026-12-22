@@ -97,9 +97,9 @@ Mochi MQTTをパッケージとしてインポートするにはほんの数行�
 import (
   "log"
 
-  mqtt "github.com/mochi-mqtt/server/v2"
-  "github.com/mochi-mqtt/server/v2/hooks/auth"
-  "github.com/mochi-mqtt/server/v2/listeners"
+  mqtt "github.com/usdot-fhwa-stol/server/v2"
+  "github.com/usdot-fhwa-stol/server/v2/hooks/auth"
+  "github.com/usdot-fhwa-stol/server/v2/listeners"
 )
 
 func main() {
