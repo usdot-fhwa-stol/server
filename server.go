@@ -454,7 +454,7 @@ func (s *Server) attachClient(cl *Client, listener string) error {
 	defer cl.Stop(nil)
 
 	if cl.Net.Conn != nil {
-		_ = cl.Net.Conn.SetDeadline(time.Now().Add(connectTimeout)) // replaced below once the keepalive is known
+		_ = cl.Net.Conn.SetDeadline(time.Now().Add(connectTimeout)) // replaced below once the client is accepted
 	}
 	pk, err := s.readConnectionPacket(cl)
 	if err != nil {
@@ -475,7 +475,6 @@ func (s *Server) attachClient(cl *Client, listener string) error {
 	}
 
 	err = s.hooks.OnConnect(cl, pk)
-	cl.refreshDeadline(cl.State.Keepalive)
 	if err != nil {
 		if code, ok := connackRefusal(err, cl.Properties.ProtocolVersion); ok {
 			_ = s.SendConnack(cl, code, false, nil) // the refusal matters more than a failed write
@@ -501,6 +500,7 @@ func (s *Server) attachClient(cl *Client, listener string) error {
 	}
 
 	defer atomic.AddInt64(&s.Info.ClientsConnected, -1)
+	cl.refreshDeadline(cl.State.Keepalive)
 
 	s.hooks.OnSessionEstablish(cl, pk)
 	cl.State.attached = true

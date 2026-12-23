@@ -615,6 +615,22 @@ func TestConnectDeadline(t *testing.T) {
 	require.Zero(t, conn.set[len(conn.set)-1])
 }
 
+func TestRefusalKeepsConnectDeadline(t *testing.T) {
+	refusing := newPeerServer(t)
+	require.NoError(t, refusing.AddHook(&refuseHook{connect: packets.ErrServerBusy}, nil))
+	for _, s := range []*Server{refusing, New(&Options{Logger: logger})} { // the second has no hook which accepts clients
+		local, remote := net.Pipe()
+		conn := &deadlineConn{Conn: local, limit: 50 * time.Millisecond}
+		done := make(chan error, 1)
+		go func() { done <- s.EstablishConnection("test", conn) }()
+		p := &testPeer{Client: s.NewClient(remote, "peer", "peer", false), t: t}
+		p.send(connectPacket("car", nil)) // keepalive 0, and never reads the CONNACK
+		require.Error(t, waitErr(t, done))
+		require.Len(t, conn.set, 1)
+		p.Stop(nil)
+	}
+}
+
 func TestCloseEndsConnectionsWithoutConnect(t *testing.T) {
 	dialTCP := func(address string) (net.Conn, error) { return net.Dial("tcp", address) }
 	netListener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -1202,6 +1218,8 @@ func TestPubrecBeforePublishIsSent(t *testing.T) {
 	require.False(t, waiting)
 
 	p.send(packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Pubcomp}, PacketID: first.PacketID + 1})
+	p.ping()
+	require.False(t, cl.State.Inflight.hasSendQuota()) // the first message still uses the only quota
 	p.puback(first.PacketID)
 	p.ping()
 	publishQos1(s, "third")

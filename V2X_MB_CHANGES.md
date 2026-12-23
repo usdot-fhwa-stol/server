@@ -117,8 +117,9 @@ flushed even when other messages are queued. `Close` disconnects the clients of 
 listener in parallel. Packet IDs have their own lock, so publishing to a client whose
 connection is blocked doesn't block the publisher.
 
-A new connection has 10 seconds to send CONNECT, including the TLS handshake. After
-that the keepalive deadline applies, or none if the keepalive is 0. `Close` also ends
+A new connection has 10 seconds to send CONNECT, including the TLS handshake. Once
+the client is accepted, the keepalive deadline applies instead, or none if the
+keepalive is 0. Writing a refusal therefore can't block for longer. `Close` also ends
 connections that have not finished connecting and refuses new ones.
 
 ### 10. Topic aliases
@@ -135,7 +136,8 @@ A publish held back by the client's Receive Maximum stays inflight after it is s
 until the client acknowledges it. Upstream forgot it at once and never restored the
 quota, so delivery stopped. Quota is restored only for messages to the client that
 took it, also when the client refuses one in PUBREC or it expires. A PUBREL or an
-unknown PUBCOMP restores none. Messages to the client no longer use the quota for
+unknown PUBCOMP restores none. A client that sends PUBREC before it gets the message
+can't gain quota either. Messages to the client no longer use the quota for
 messages from the client.
 
 Waiting publishes are sent in the order they were queued, and a new publish waits

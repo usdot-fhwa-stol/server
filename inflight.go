@@ -74,8 +74,12 @@ func (i *Inflight) Set(m packets.Packet) bool {
 func (i *Inflight) replace(m packets.Packet) bool {
 	i.Lock()
 	defer i.Unlock()
-	if have, ok := i.internal[m.PacketID]; !ok || isOutbound(have) != isOutbound(m) {
+	have, ok := i.internal[m.PacketID]
+	if !ok || isOutbound(have) != isOutbound(m) {
 		return false
+	}
+	if have.Expiry < 0 { // acknowledged before it took quota, which its PUBCOMP will restore
+		atomic.AddInt32(&i.sendQuota, -1)
 	}
 	i.set(m)
 	return true
