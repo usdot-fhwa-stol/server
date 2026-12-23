@@ -136,3 +136,12 @@ until the client acknowledges it. Upstream forgot it at once and never restored 
 quota, so delivery stopped. Quota is restored only for messages that took it, also
 when the client refuses one in PUBREC or it expires. After a reconnect, resent
 messages count against the Receive Maximum and the rest wait.
+
+### 12. Client limit
+
+The check against `MaximumClients` and the increment of `ClientsConnected` are one
+step, right before `OnConnectAuthenticate`. Upstream checked much earlier, so clients
+that connected at the same time could exceed the limit. `ClientsConnected` therefore
+includes a client while it is authenticated. As in upstream, a client that connects
+when the limit is already reached is refused even if it would replace its own
+connection. If the limit is reached only while it connects, it is accepted.

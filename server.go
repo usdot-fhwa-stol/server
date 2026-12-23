@@ -461,13 +461,7 @@ func (s *Server) attachClient(cl *Client, listener string) error {
 
 	cl.ParseConnect(listener, pk)
 	if atomic.LoadInt64(&s.Info.ClientsConnected) >= s.Options.Capabilities.MaximumClients {
-		if cl.Properties.ProtocolVersion < 5 {
-			s.SendConnack(cl, packets.ErrServerUnavailable, false, nil)
-		} else {
-			s.SendConnack(cl, packets.ErrServerBusy, false, nil)
-		}
-
-		return packets.ErrServerBusy
+		return s.refuseBusy(cl)
 	}
 
 	code := s.validateConnect(cl, pk) // [MQTT-3.1.4-1] [MQTT-3.1.4-2]
@@ -489,8 +483,13 @@ func (s *Server) attachClient(cl *Client, listener string) error {
 
 	mu := s.sessionLock(cl.ID)
 	mu.Lock()
+	if !s.countConnected(cl) { // before the hook, which may keep state for each client it accepts
+		mu.Unlock()
+		return s.refuseBusy(cl)
+	}
 	if !s.hooks.OnConnectAuthenticate(cl, pk) {
 		mu.Unlock() // [MQTT-3.1.4-2]
+		atomic.AddInt64(&s.Info.ClientsConnected, -1)
 		err := s.SendConnack(cl, packets.ErrBadUsernameOrPassword, false, nil)
 		if err != nil {
 			return fmt.Errorf("invalid connection send ack: %w", err)
@@ -499,7 +498,6 @@ func (s *Server) attachClient(cl *Client, listener string) error {
 		return packets.ErrBadUsernameOrPassword
 	}
 
-	atomic.AddInt64(&s.Info.ClientsConnected, 1)
 	defer atomic.AddInt64(&s.Info.ClientsConnected, -1)
 
 	s.hooks.OnSessionEstablish(cl, pk)
@@ -538,6 +536,34 @@ func (s *Server) attachClient(cl *Client, listener string) error {
 	}
 
 	return err
+}
+
+// countConnected adds a client to ClientsConnected unless that would exceed
+// MaximumClients. A client which replaces its own connection is always counted,
+// because the old connection ends. The caller holds the session lock.
+func (s *Server) countConnected(cl *Client) bool {
+	existing, ok := s.Clients.Get(cl.ID)
+	takeover := ok && existing.State.attached
+	for {
+		n := atomic.LoadInt64(&s.Info.ClientsConnected)
+		if n >= s.Options.Capabilities.MaximumClients && !takeover {
+			return false
+		}
+		if atomic.CompareAndSwapInt64(&s.Info.ClientsConnected, n, n+1) {
+			return true
+		}
+	}
+}
+
+// refuseBusy tells a client that the server has reached MaximumClients.
+func (s *Server) refuseBusy(cl *Client) error {
+	if cl.Properties.ProtocolVersion < 5 {
+		s.SendConnack(cl, packets.ErrServerUnavailable, false, nil)
+	} else {
+		s.SendConnack(cl, packets.ErrServerBusy, false, nil)
+	}
+
+	return packets.ErrServerBusy
 }
 
 // runSession acknowledges an attached client, resends its inflight messages and

@@ -1099,3 +1099,76 @@ func TestSessionExpiryInDisconnectIsLimited(t *testing.T) {
 		require.Equal(t, expected, cl.Properties.Props.SessionExpiryInterval)
 	}
 }
+
+// connectHook holds connections in OnConnect until enough of them have arrived.
+type connectHook struct {
+	AllowHook
+	arrived sync.WaitGroup
+	refuse  atomic.Bool
+}
+
+func (h *connectHook) Provides(b byte) bool { return b == OnConnect || h.AllowHook.Provides(b) }
+
+func (h *connectHook) OnConnect(*Client, packets.Packet) error {
+	h.arrived.Done()
+	h.arrived.Wait()
+	return nil
+}
+
+func (h *connectHook) OnConnectAuthenticate(*Client, packets.Packet) bool { return !h.refuse.Load() }
+
+func TestMaximumClientsWithSimultaneousConnects(t *testing.T) {
+	s := New(&Options{Logger: logger})
+	t.Cleanup(func() { _ = s.Close() })
+	s.Options.Capabilities.MaximumClients = 3
+	h := new(connectHook)
+	require.NoError(t, s.AddHook(h, nil))
+	connect := func(ids ...string) (accepted int, peers []*testPeer) {
+		h.arrived.Add(len(ids))
+		for _, id := range ids {
+			p := dialPeer(t, s, 5)
+			p.send(connectPacket(id, nil))
+			peers = append(peers, p)
+		}
+		for _, p := range peers {
+			if code := p.read().ReasonCode; code == 0 {
+				accepted++
+			} else {
+				require.Contains(t, []byte{packets.ErrServerBusy.Code, packets.ErrBadUsernameOrPassword.Code}, code)
+				require.Error(t, waitErr(t, p.done))
+			}
+		}
+		return accepted, peers
+	}
+	connected := func() int64 { return atomic.LoadInt64(&s.Info.ClientsConnected) }
+
+	h.refuse.Store(true)
+	accepted, _ := connect("a", "b", "c", "d", "e")
+	require.Zero(t, accepted)
+	require.Zero(t, connected())
+
+	h.refuse.Store(false)
+	accepted, peers := connect("a", "b", "c", "d", "e", "f", "g", "h", "i")
+	require.Equal(t, 3, accepted)
+	require.Equal(t, int64(3), connected())
+	for _, p := range peers {
+		p.Stop(nil)
+	}
+	require.Eventually(t, func() bool { return connected() == 0 }, 5*time.Second, time.Millisecond)
+
+	// A client that replaces its own connection doesn't need a free place.
+	_, peers = connect("a")
+	go peers[0].drain()
+	_, _ = connect("b")
+	h.arrived.Add(2)
+	again, other := dialPeer(t, s, 5), dialPeer(t, s, 5)
+	mu := s.sessionLock("a")
+	mu.Lock() // let the other client take the last free place first
+	again.send(connectPacket("a", nil))
+	other.send(connectPacket("c", nil))
+	otherCode := other.read().ReasonCode
+	mu.Unlock()
+	require.Zero(t, otherCode)
+	require.Zero(t, again.read().ReasonCode)
+	require.Eventually(t, func() bool { return connected() == 3 }, 5*time.Second, time.Millisecond)
+}
