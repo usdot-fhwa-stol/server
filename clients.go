@@ -355,7 +355,7 @@ func (cl *Client) startDelayed(pk packets.Packet) bool {
 		return true // another goroutine was faster
 	}
 	// Leave half of the queue to new messages, which are dropped if it is full.
-	if len(cl.State.outbound) > cap(cl.State.outbound)/2 || !inflight.takeSendQuota() {
+	if inflight.resuming || len(cl.State.outbound) > cap(cl.State.outbound)/2 || !inflight.takeSendQuota() {
 		return false
 	}
 	pk.Expiry = 0
@@ -402,12 +402,31 @@ func (cl *Client) restoreInflights(pks []packets.Packet) {
 	}
 }
 
+// moveInflights hands all inflight messages to the connection that resumes the session.
+// It is one step: a publisher that still uses the old connection either adds its message
+// before it, and the message moves too, or gets next from reserve. The messages stay in
+// the store. New publishes wait until ResendInflightMessages is done.
+func (cl *Client) moveInflights(next *Client) {
+	from, to := cl.State.Inflight, next.State.Inflight
+	from.Lock()
+	defer from.Unlock()
+
+	to.Lock()
+	to.internal, from.internal = from.internal, map[uint16]packets.Packet{}
+	to.order, from.order = from.order, map[uint16]uint64{}
+	to.received, from.received = from.received, map[uint16]struct{}{}
+	to.added = from.added
+	to.resuming = true
+	to.Unlock()
+	to.reserveSendQuota()
+	atomic.StoreUint32(&next.State.packetID, atomic.LoadUint32(&cl.State.packetID))
+
+	from.waiting = nil
+	from.next = next
+}
+
 // ResendInflightMessages attempts to resend any pending inflight messages to connected clients.
 func (cl *Client) ResendInflightMessages(force bool) error {
-	if cl.State.Inflight.Len() == 0 {
-		return nil
-	}
-
 	for _, tk := range cl.State.Inflight.GetAll(false) {
 		waiting := tk.Expiry < 0 // sendDelayed checks and sends these
 		if !waiting && !cl.canReplay(tk) {
@@ -433,6 +452,9 @@ func (cl *Client) ResendInflightMessages(force bool) error {
 			}
 		}
 	}
+	cl.State.Inflight.Lock()
+	cl.State.Inflight.resuming = false
+	cl.State.Inflight.Unlock()
 	cl.sendDelayed()
 
 	return nil
@@ -452,6 +474,9 @@ func (cl *Client) ClearInflights() {
 func (cl *Client) ClearExpiredInflights(now, maximumExpiry int64) []uint16 {
 	deleted := []uint16{}
 	for _, tk := range cl.State.Inflight.GetAll(false) {
+		if tk.Expiry < 0 && tk.Properties.MessageExpiryInterval > 0 { // waiting messages expire too
+			tk.Expiry = tk.Created + int64(tk.Properties.MessageExpiryInterval)
+		}
 		expired := tk.ProtocolVersion == 5 && tk.Expiry > 0 && tk.Expiry < now // [MQTT-3.3.2-5]
 
 		// If the maximum message expiry interval is set (greater than 0), and the message

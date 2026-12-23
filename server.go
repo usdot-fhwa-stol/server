@@ -718,15 +718,7 @@ func (s *Server) inheritClientSession(pk packets.Packet, cl *Client) bool {
 		}
 
 		existing.State.isTakenOver.Store(true)
-		if inflight := existing.State.Inflight.Clone(); len(inflight.internal)+len(inflight.received) > 0 {
-			cl.State.Inflight = inflight // [MQTT-3.1.2-5]
-			atomic.StoreUint32(&cl.State.packetID, atomic.LoadUint32(&existing.State.packetID))
-			if cl.State.Inflight.maximumReceiveQuota == 0 && cl.ops.options.Capabilities.ReceiveMaximum != 0 {
-				cl.State.Inflight.ResetReceiveQuota(int32(cl.ops.options.Capabilities.ReceiveMaximum)) // server receive max per client
-				cl.State.Inflight.ResetSendQuota(int32(cl.Properties.Props.ReceiveMaximum))            // client receive max
-			}
-			cl.State.Inflight.reserveSendQuota()
-		}
+		existing.moveInflights(cl) // [MQTT-3.1.2-5]
 
 		for _, sub := range existing.State.Subscriptions.GetAll() {
 			existed := !s.Topics.Subscribe(cl.ID, sub) // [MQTT-3.8.4-3]
@@ -737,9 +729,8 @@ func (s *Server) inheritClientSession(pk packets.Packet, cl *Client) bool {
 		}
 
 		// Clean the state of the existing client to prevent sequential take-overs
-		// from increasing memory usage by inflights + subs * client-id.
+		// from increasing memory usage by subs * client-id.
 		s.UnsubscribeClient(existing)
-		existing.ClearInflights()
 
 		s.Log.Debug("session taken over", "client", cl.ID, "old_remote", existing.Net.Remote, "new_remote", cl.Net.Remote)
 
@@ -1238,7 +1229,11 @@ func (s *Server) publishToClient(cl *Client, sub packets.Subscription, pk packet
 		}
 
 		out.PacketID = uint16(i)                      // [MQTT-2.2.1-4]
-		if ok := cl.State.Inflight.reserve(out); ok { // [MQTT-4.3.2-3] [MQTT-4.3.3-3]
+		isNew, next := cl.State.Inflight.reserve(out) // [MQTT-4.3.2-3] [MQTT-4.3.3-3]
+		if next != nil {
+			return s.publishToClient(next, sub, pk) // a new connection resumed the session meanwhile
+		}
+		if isNew {
 			atomic.AddInt64(&s.Info.Inflight, 1)
 		}
 		s.hooks.OnQosPublish(cl, out, out.Created, 0) // before the client can acknowledge it
@@ -1252,7 +1247,7 @@ func (s *Server) publishToClient(cl *Client, sub packets.Subscription, pk packet
 			inflight.Unlock()
 			return out, packets.CodeDisconnect // the session ended or was taken over, or the client guessed the packet id
 		}
-		waiting := len(inflight.waiting) > 0 || !inflight.takeSendQuota()
+		waiting := inflight.resuming || len(inflight.waiting) > 0 || !inflight.takeSendQuota()
 		if waiting {
 			out.Expiry = -1
 			inflight.waiting = append(inflight.waiting, out.PacketID)

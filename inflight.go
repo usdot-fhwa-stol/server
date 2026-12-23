@@ -26,6 +26,8 @@ type Inflight struct {
 	added               uint64                    // the last position in order
 	waiting             []uint16                  // ids of the publishes waiting for send quota, oldest first; their expiry is negative
 	received            map[uint16]struct{}       // ids of inbound QoS 2 publishes which share their id with an outbound message
+	resuming            bool                      // publishes wait until the resumed session has resent its messages
+	next                *Client                   // the connection that took over the messages, if any
 	receiveQuota        int32                     // remaining inbound qos quota for flow control
 	sendQuota           int32                     // remaining outbound qos quota for flow control
 	maximumReceiveQuota int32                     // maximum allowed receive quota
@@ -52,10 +54,14 @@ func isInbound(pk packets.Packet) bool {
 }
 
 // Set adds or updates an inflight packet by packet id. It returns true if the packet
-// is a new entry. An acknowledgement never replaces a message to the client.
+// is a new entry. An acknowledgement never replaces a message to the client, and
+// nothing is added once another connection has taken over the messages.
 func (i *Inflight) Set(m packets.Packet) bool {
 	i.Lock()
 	defer i.Unlock()
+	if i.next != nil {
+		return false
+	}
 	return i.set(m)
 }
 
@@ -87,14 +93,18 @@ func (i *Inflight) set(m packets.Packet) bool {
 }
 
 // reserve adds a publish before it is ready to be sent. Until then it holds no send
-// quota, and nothing else sends it.
-func (i *Inflight) reserve(m packets.Packet) bool {
+// quota, and nothing else sends it. If another connection has taken over the messages,
+// reserve adds nothing and returns that connection.
+func (i *Inflight) reserve(m packets.Packet) (isNew bool, next *Client) {
 	i.Lock()
 	defer i.Unlock()
+	if i.next != nil {
+		return false, i.next
+	}
 	m.Expiry = -1
-	isNew := i.set(m)
+	isNew = i.set(m)
 	i.stopWaiting(m.PacketID)
-	return isNew
+	return isNew, nil
 }
 
 func (i *Inflight) stopWaiting(id uint16) {

@@ -172,3 +172,14 @@ that connected at the same time could exceed the limit. `ClientsConnected` there
 includes a client while it is authenticated. As in upstream, a client that connects
 when the limit is already reached is refused even if it would replace its own
 connection. If the limit is reached only while it connects, it is accepted.
+
+### 14. Session resume
+
+When a client resumes its session, its inflight messages move to the new connection in
+one step. A publisher that still uses the old connection either adds its message before
+the move, or is sent to the new connection. Upstream copied the messages and then
+cleared the old ones, so a QoS 1 or 2 message published in between was lost.
+
+New QoS 1 and 2 publishes wait until the CONNACK is sent and the older messages are
+resent. Otherwise they could arrive before the CONNACK, or twice. The messages stay in
+the store during the move, and `Info.Inflight` still counts them.

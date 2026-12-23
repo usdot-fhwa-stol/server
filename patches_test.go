@@ -1479,3 +1479,146 @@ func TestMaximumClientsWithSimultaneousConnects(t *testing.T) {
 	require.Zero(t, again.read().ReasonCode)
 	require.Eventually(t, func() bool { return connected() == 3 }, 5*time.Second, time.Millisecond)
 }
+
+func keepSession(pk *packets.Packet) {
+	pk.Properties.SessionExpiryInterval = 60
+	pk.Properties.SessionExpiryIntervalFlag = true
+}
+
+// A publisher can look up the old connection just before the session moves to a new one.
+func TestPublishToReplacedConnectionReachesTheNewOne(t *testing.T) {
+	s := newPeerServer(t)
+	for _, waiting := range []bool{false, true} {
+		id := fmt.Sprintf("resumed-%v", waiting)
+		first := connectPeer(t, s, 5, id, keepSession)
+		old, _ := s.Clients.Get(id)
+		s.Topics.Subscribe(id, packets.Subscription{Filter: id, Qos: 1})
+		if waiting {
+			publishQos1(s, id)
+			require.False(t, first.read().FixedHeader.Dup)
+		}
+		go first.drain()
+		second := connectPeer(t, s, 5, id, keepSession)
+		if waiting { // sent before the late message
+			pk := second.read()
+			require.True(t, pk.FixedHeader.Dup)
+			second.puback(pk.PacketID)
+		}
+
+		_, err := s.publishToClient(old, packets.Subscription{Filter: id, Qos: 1},
+			packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1}, TopicName: id, Payload: []byte("late")})
+		require.NoError(t, err)
+		pk := second.read()
+		require.Equal(t, []byte("late"), pk.Payload)
+		require.False(t, pk.FixedHeader.Dup)
+		second.puback(pk.PacketID)
+		second.ping()
+		require.Zero(t, atomic.LoadInt64(&s.Info.Inflight))
+	}
+}
+
+func TestPublishDuringResumeFollowsConnack(t *testing.T) {
+	s := newPeerServer(t)
+	first := connectPeer(t, s, 5, "resumed", keepSession)
+	old, _ := s.Clients.Get("resumed")
+	s.Topics.Subscribe("resumed", packets.Subscription{Filter: "resumed", Qos: 1})
+	go first.drain()
+
+	second := dialPeer(t, s, 5)
+	second.send(connectPacket("resumed", keepSession))
+	require.Eventually(t, func() bool {
+		cl, _ := s.Clients.Get("resumed")
+		return cl != old
+	}, 5*time.Second, time.Millisecond)
+	publishQos1(s, "resumed") // the CONNACK is not read yet
+
+	require.Equal(t, packets.Connack, second.read().FixedHeader.Type)
+	pk := second.read()
+	require.Equal(t, packets.Publish, pk.FixedHeader.Type)
+	require.False(t, pk.FixedHeader.Dup)
+	second.puback(pk.PacketID)
+	second.ping() // it is not sent twice
+}
+
+func TestNoMessageIsLostWhileResuming(t *testing.T) {
+	const messages, publishers = 3000, 4
+	s := newPeerServer(t)
+	peer := connectPeer(t, s, 5, "resumed", keepSession)
+	s.Topics.Subscribe("resumed", packets.Subscription{Filter: "resumed", Qos: 1})
+
+	var wg sync.WaitGroup
+	for p := 0; p < publishers; p++ {
+		wg.Add(1)
+		go func(p int) {
+			defer wg.Done()
+			for n := 0; n < messages/publishers; n++ {
+				s.publishToSubscribers(packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1},
+					TopicName: "resumed", Payload: []byte(fmt.Sprintf("%d/%d", p, n))})
+				time.Sleep(20 * time.Microsecond)
+			}
+		}(p)
+	}
+	published := make(chan struct{})
+	go func() { wg.Wait(); close(published) }()
+
+	got := map[string]bool{}
+	receive := func(limit int, wait time.Duration) {
+		for ; limit > 0 && len(got) < messages; limit-- {
+			_ = peer.Net.Conn.SetReadDeadline(time.Now().Add(wait))
+			fh := new(packets.FixedHeader)
+			if peer.ReadFixedHeader(fh) != nil {
+				return // nothing more to read
+			}
+			pk, err := peer.ReadPacket(fh)
+			require.NoError(t, err)
+			got[string(pk.Payload)] = true
+			peer.puback(pk.PacketID)
+		}
+	}
+	for done := false; !done; {
+		select {
+		case <-published:
+			done = true
+		default:
+		}
+		go peer.drain()
+		peer = connectPeer(t, s, 5, "resumed", keepSession)
+		receive(20, 50*time.Millisecond)
+	}
+	receive(2*messages, 2*time.Second)
+	require.Equal(t, messages, len(got))
+	require.Eventually(t, func() bool { return atomic.LoadInt64(&s.Info.Inflight) == 0 }, 5*time.Second, time.Millisecond)
+}
+
+func TestExpiryAfterFailedResume(t *testing.T) {
+	s := newPeerServer(t)
+	first := connectPeer(t, s, 5, "resumed", keepSession)
+	s.Topics.Subscribe("resumed", packets.Subscription{Filter: "resumed", Qos: 1})
+	first.Stop(nil)
+	waitErr(t, first.done)
+	second := dialPeer(t, s, 5)
+	second.send(connectPacket("resumed", keepSession))
+	second.Stop(nil) // before the CONNACK
+	waitErr(t, second.done)
+
+	now := time.Now().Unix()
+	s.publishToSubscribers(packets.Packet{ProtocolVersion: 5, FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1},
+		TopicName: "resumed", Created: now, Properties: packets.Properties{MessageExpiryInterval: 1}})
+	cl, _ := s.Clients.Get("resumed")
+	require.Equal(t, 1, cl.State.Inflight.Len())
+	require.Empty(t, cl.ClearExpiredInflights(now, 0))
+	require.Len(t, cl.ClearExpiredInflights(now+10, 0), 1)
+}
+
+// The old connection may still process a publish from the client after the session moved.
+// Its acknowledgement must not replace a stored message to the client with the same id.
+func TestAcknowledgementAfterSessionMoved(t *testing.T) {
+	s := newServer()
+	defer s.Close()
+	old, next := s.NewClient(nil, "test", "resumed", false), s.NewClient(nil, "test", "resumed", false)
+	old.State.Inflight.Set(packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1}, PacketID: 1})
+	old.moveInflights(next)
+	require.False(t, old.State.Inflight.Set(packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Pubrec}, PacketID: 1}))
+	require.Zero(t, old.State.Inflight.Len())
+	require.Equal(t, 1, next.State.Inflight.Len())
+}
