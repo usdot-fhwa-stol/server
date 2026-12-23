@@ -174,6 +174,7 @@ type ops struct {
 	options *Options     // a pointer to the server options and capabilities, for referencing in clients
 	info    *system.Info // pointers to server system info
 	hooks   *Hooks       // pointer to the server hooks
+	clients *Clients     // the current client for each id
 	log     *slog.Logger // a structured logger for the client
 }
 
@@ -258,6 +259,7 @@ func (s *Server) NewClient(c net.Conn, listener string, id string, inline bool) 
 		options: s.Options,
 		info:    s.Info,
 		hooks:   s.hooks,
+		clients: s.Clients,
 		log:     s.Log,
 	})
 
@@ -1091,7 +1093,7 @@ func (s *Server) processPublish(cl *Client, pk packets.Packet) error {
 
 	if ok := cl.State.Inflight.Set(ack); ok {
 		atomic.AddInt64(&s.Info.Inflight, 1)
-		s.hooks.OnQosPublish(cl, ack, ack.Created, 0)
+		cl.storeInflight(ack)
 	}
 
 	err = cl.WritePacket(ack)
@@ -1102,7 +1104,7 @@ func (s *Server) processPublish(cl *Client, pk packets.Packet) error {
 	if pk.FixedHeader.Qos == 1 {
 		if ok := cl.State.Inflight.deleteInbound(ack.PacketID); ok {
 			atomic.AddInt64(&s.Info.Inflight, -1)
-			s.hooks.OnQosComplete(cl, ack)
+			cl.completeInflight(ack)
 		}
 		cl.State.Inflight.IncreaseReceiveQuota()
 	}
@@ -1228,15 +1230,18 @@ func (s *Server) publishToClient(cl *Client, sub packets.Subscription, pk packet
 			return out, packets.ErrQuotaExceeded
 		}
 
-		out.PacketID = uint16(i)                      // [MQTT-2.2.1-4]
-		isNew, next := cl.State.Inflight.reserve(out) // [MQTT-4.3.2-3] [MQTT-4.3.3-3]
+		out.PacketID = uint16(i)                           // [MQTT-2.2.1-4]
+		isNew, next, err := cl.State.Inflight.reserve(out) // [MQTT-4.3.2-3] [MQTT-4.3.3-3]
+		if err != nil {
+			return out, err
+		}
 		if next != nil {
 			return s.publishToClient(next, sub, pk) // a new connection resumed the session meanwhile
 		}
 		if isNew {
 			atomic.AddInt64(&s.Info.Inflight, 1)
 		}
-		s.hooks.OnQosPublish(cl, out, out.Created, 0) // before the client can acknowledge it
+		cl.storeInflight(out) // before the client can acknowledge it
 
 		// One lock covers taking quota and marking or queueing the publish. An
 		// acknowledgement either frees its quota first or finds this publish waiting,
@@ -1271,7 +1276,7 @@ func (s *Server) publishToClient(cl *Client, sub packets.Subscription, pk packet
 		cl.ops.hooks.OnPublishDropped(cl, pk)
 		if out.FixedHeader.Qos > 0 && cl.State.Inflight.deleteOutbound(out.PacketID) {
 			atomic.AddInt64(&s.Info.Inflight, -1)
-			s.hooks.OnQosDropped(cl, out)
+			cl.dropInflight(out)
 		}
 		return out, packets.ErrPendingClientWritesExceeded
 	}
@@ -1334,7 +1339,7 @@ func (s *Server) processPuback(cl *Client, pk packets.Packet) error {
 	// An unknown packet ID is omitted, but would be packets.ErrPacketIdentifierNotFound.
 	if ok := cl.State.Inflight.deleteOutbound(pk.PacketID); ok { // [MQTT-4.3.2-5]
 		atomic.AddInt64(&s.Info.Inflight, -1)
-		s.hooks.OnQosComplete(cl, pk)
+		cl.completeInflight(pk)
 	}
 
 	return nil
@@ -1342,20 +1347,23 @@ func (s *Server) processPuback(cl *Client, pk packets.Packet) error {
 
 // processPubrec processes a Pubrec packet, denoting receipt of a QOS 2 packet sent from the server.
 func (s *Server) processPubrec(cl *Client, pk packets.Packet) error {
+	notFound := s.buildAck(pk.PacketID, packets.Pubrel, 1, pk.Properties, packets.ErrPacketIdentifierNotFound)
 	if pki, ok := cl.State.Inflight.Get(pk.PacketID); !ok || isInbound(pki) { // [MQTT-4.3.3-7] [MQTT-4.3.3-13]
-		return cl.WritePacket(s.buildAck(pk.PacketID, packets.Pubrel, 1, pk.Properties, packets.ErrPacketIdentifierNotFound))
+		return cl.WritePacket(notFound)
 	}
 
 	if pk.ReasonCode >= packets.ErrUnspecifiedError.Code || !pk.ReasonCodeValid() { // [MQTT-4.3.3-4]
 		if ok := cl.State.Inflight.deleteOutbound(pk.PacketID); ok { // 4.9 Flow Control
 			atomic.AddInt64(&s.Info.Inflight, -1)
 		}
-		cl.ops.hooks.OnQosDropped(cl, pk)
+		cl.dropInflight(pk)
 		return nil // as per MQTT5 Section 4.13.2 paragraph 2
 	}
 
 	ack := s.buildAck(pk.PacketID, packets.Pubrel, 1, pk.Properties, packets.CodeSuccess) // [MQTT-4.3.3-4] ![MQTT-4.3.3-6]
-	cl.State.Inflight.Set(ack)                                                            // [MQTT-4.3.3-5]
+	if !cl.State.Inflight.replace(ack) {                                                  // [MQTT-4.3.3-5]
+		return cl.WritePacket(notFound)
+	}
 	return cl.WritePacket(ack)
 }
 
@@ -1368,13 +1376,13 @@ func (s *Server) processPubrel(cl *Client, pk packets.Packet) error {
 	if pk.ReasonCode >= packets.ErrUnspecifiedError.Code || !pk.ReasonCodeValid() { // [MQTT-4.3.3-9]
 		if ok := cl.State.Inflight.deleteInbound(pk.PacketID); ok {
 			atomic.AddInt64(&s.Info.Inflight, -1)
-			cl.ops.hooks.OnQosDropped(cl, pk)
+			cl.dropInflight(pk)
 		}
 		return nil
 	}
 
 	ack := s.buildAck(pk.PacketID, packets.Pubcomp, 0, pk.Properties, packets.CodeSuccess) // [MQTT-4.3.3-11]
-	cl.State.Inflight.Set(ack)
+	cl.State.Inflight.replace(ack)
 
 	err := cl.WritePacket(ack)
 	if err != nil {
@@ -1384,7 +1392,7 @@ func (s *Server) processPubrel(cl *Client, pk packets.Packet) error {
 	cl.State.Inflight.IncreaseReceiveQuota()                    // +1 RECV QUOTA
 	if ok := cl.State.Inflight.deleteInbound(pk.PacketID); ok { // [MQTT-4.3.3-12]
 		atomic.AddInt64(&s.Info.Inflight, -1)
-		s.hooks.OnQosComplete(cl, pk)
+		cl.completeInflight(pk)
 	}
 
 	return nil
@@ -1395,7 +1403,7 @@ func (s *Server) processPubcomp(cl *Client, pk packets.Packet) error {
 	// regardless of whether the pubcomp is a success or failure, we end the qos flow, delete inflight, and restore the send quota.
 	if ok := cl.State.Inflight.deleteOutbound(pk.PacketID); ok { // +1 SENT QUOTA
 		atomic.AddInt64(&s.Info.Inflight, -1)
-		s.hooks.OnQosComplete(cl, pk)
+		cl.completeInflight(pk)
 	}
 
 	return nil
@@ -2017,11 +2025,7 @@ func (s *Server) clearExpiredRetainedMessages(now int64) {
 // clearExpiredInflights deletes any inflight messages which have expired.
 func (s *Server) clearExpiredInflights(now int64) {
 	for _, client := range s.Clients.GetAll() {
-		if deleted := client.ClearExpiredInflights(now, s.Options.Capabilities.MaximumMessageExpiryInterval); len(deleted) > 0 {
-			for _, id := range deleted {
-				s.hooks.OnQosDropped(client, packets.Packet{PacketID: id})
-			}
-		}
+		client.ClearExpiredInflights(now, s.Options.Capabilities.MaximumMessageExpiryInterval)
 	}
 }
 

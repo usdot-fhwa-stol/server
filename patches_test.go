@@ -1622,3 +1622,192 @@ func TestAcknowledgementAfterSessionMoved(t *testing.T) {
 	require.Zero(t, old.State.Inflight.Len())
 	require.Equal(t, 1, next.State.Inflight.Len())
 }
+
+// A publisher on the old connection stores its message after the new connection completed it.
+func TestCompletedMessageStaysOutOfTheStore(t *testing.T) {
+	s := newPeerServer(t)
+	h := &qosHook{stored: map[uint16]string{}}
+	require.NoError(t, s.AddHook(h, nil))
+	first := connectPeer(t, s, 5, "resumed", keepSession)
+	s.Topics.Subscribe("resumed", packets.Subscription{Filter: "resumed", Qos: 1})
+
+	storing, release, published := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	h.publishing = func(packets.Packet) {
+		block := false
+		once.Do(func() { block = true })
+		if block {
+			close(storing)
+			<-release
+		}
+	}
+	go func() { publishQos1(s, "resumed"); close(published) }()
+	<-storing
+	go first.drain()
+	second := connectPeer(t, s, 5, "resumed", keepSession)
+	id := second.read().PacketID
+	second.puback(id)
+	second.ping()
+	close(release)
+	<-published
+	require.Empty(t, h.topic(id))
+	require.Zero(t, atomic.LoadInt64(&s.Info.Inflight))
+}
+
+// A connection is still resending when a clean start ends its session, and the new
+// session uses the same packet id.
+func TestEndedSessionLeavesTheStoreToTheNewOne(t *testing.T) {
+	for _, publish := range []bool{false, true} {
+		t.Run(fmt.Sprintf("new message %t", publish), func(t *testing.T) {
+			s := newPeerServer(t)
+			h := &qosHook{stored: map[uint16]string{}}
+			require.NoError(t, s.AddHook(h, nil))
+			first := connectPeer(t, s, 5, "resumed", keepSession)
+			s.Topics.Subscribe("resumed", packets.Subscription{Filter: "old", Qos: 1})
+			first.Stop(nil)
+			waitErr(t, first.done)
+			publishQos1(s, "old")
+			publishQos1(s, "old")
+
+			storing, release := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			h.publishing = func(packets.Packet) {
+				block := false
+				once.Do(func() { block = true })
+				if block {
+					close(storing)
+					<-release
+				}
+			}
+			second := connectPeer(t, s, 5, "resumed", keepSession)
+			<-storing
+			go second.drain()
+			third := connectPeer(t, s, 5, "resumed", func(pk *packets.Packet) { keepSession(pk); pk.Connect.Clean = true })
+			want := map[uint16]string{}
+			if publish {
+				s.Topics.Subscribe("resumed", packets.Subscription{Filter: "new", Qos: 1})
+				publishQos1(s, "new")
+				want[third.read().PacketID] = "new"
+			}
+			close(release)
+			waitErr(t, second.done)
+			h.Lock()
+			defer h.Unlock()
+			require.Equal(t, want, h.stored)
+		})
+	}
+}
+
+func TestPublishToEndedSessionIsRefused(t *testing.T) {
+	s := newPeerServer(t)
+	first := connectPeer(t, s, 5, "resumed", keepSession)
+	old, _ := s.Clients.Get("resumed")
+	go first.drain()
+	connectPeer(t, s, 5, "resumed", func(pk *packets.Packet) { pk.Connect.Clean = true })
+	_, err := s.publishToClient(old, packets.Subscription{Filter: "a", Qos: 1},
+		packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1}, TopicName: "a"})
+	require.ErrorIs(t, err, packets.CodeDisconnect)
+	require.Zero(t, atomic.LoadInt64(&s.Info.Inflight))
+}
+
+func TestPublishToDisconnectedCleanSessionIsRefused(t *testing.T) {
+	s := newPeerServer(t)
+	h := &qosHook{stored: map[uint16]string{}}
+	require.NoError(t, s.AddHook(h, nil))
+	first := connectPeer(t, s, 5, "resumed", nil) // the session ends with the connection
+	old, _ := s.Clients.Get("resumed")
+	first.Stop(nil)
+	waitErr(t, first.done)
+	_, err := s.publishToClient(old, packets.Subscription{Filter: "a", Qos: 1},
+		packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1}, TopicName: "a"})
+	require.ErrorIs(t, err, packets.CodeDisconnect)
+	require.Zero(t, atomic.LoadInt64(&s.Info.Inflight))
+	require.Empty(t, h.stored)
+}
+
+// A publisher stores its message after the session ended and the next one took the packet id.
+func TestLateStoreAfterSessionExpired(t *testing.T) {
+	s := newPeerServer(t)
+	h := &qosHook{stored: map[uint16]string{}}
+	require.NoError(t, s.AddHook(h, nil))
+	first := connectPeer(t, s, 5, "resumed", nil)
+	s.Topics.Subscribe("resumed", packets.Subscription{Filter: "old", Qos: 1})
+	storing, release, published := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	h.publishing = func(pk packets.Packet) {
+		if pk.TopicName == "old" {
+			close(storing)
+			<-release
+		}
+	}
+	go func() { publishQos1(s, "old"); close(published) }()
+	<-storing
+	first.Stop(nil)
+	waitErr(t, first.done)
+	second := connectPeer(t, s, 5, "resumed", keepSession)
+	s.Topics.Subscribe("resumed", packets.Subscription{Filter: "new", Qos: 1})
+	publishQos1(s, "new")
+	id := second.read().PacketID
+	close(release)
+	<-published
+	require.Equal(t, "new", h.topic(id))
+}
+
+func TestAcknowledgementOfExpiredMessage(t *testing.T) {
+	inflight := NewInflights()
+	require.False(t, inflight.replace(packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Pubrel}, PacketID: 1}))
+	require.Zero(t, inflight.Len())
+	inflight.Set(packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 2}, PacketID: 1})
+	require.False(t, inflight.replace(packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Pubcomp}, PacketID: 1}))
+	require.True(t, inflight.replace(packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Pubrel}, PacketID: 1}))
+}
+
+func TestMaximumExpiryOnResume(t *testing.T) {
+	now := time.Now().Unix()
+	pk := packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1}, Created: now - 50, Expiry: -1}
+	require.False(t, inflightExpired(pk, now, 0))
+	require.True(t, inflightExpired(pk, now, 10))
+	pk.Properties.MessageExpiryInterval = 100
+	require.False(t, inflightExpired(pk, now, 0))
+	require.True(t, inflightExpired(pk, now, 10))
+}
+
+func TestExpiredMessageIsNotSentOnResume(t *testing.T) {
+	for _, restored := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restored %t", restored), func(t *testing.T) {
+			s := newPeerServer(t)
+			h := &qosHook{stored: map[uint16]string{}}
+			require.NoError(t, s.AddHook(h, nil))
+			first := connectPeer(t, s, 5, "resumed", keepSession)
+			s.Topics.Subscribe("resumed", packets.Subscription{Filter: "#", Qos: 1})
+			first.Stop(nil)
+			waitErr(t, first.done)
+			cl, _ := s.Clients.Get("resumed")
+
+			publish := func(topic string, expiry uint32) {
+				pk := packets.Packet{ProtocolVersion: 5, FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1}, TopicName: topic,
+					Created: time.Now().Unix() - 3, Properties: packets.Properties{MessageExpiryInterval: expiry}}
+				if !restored {
+					s.publishToSubscribers(pk)
+					return
+				}
+				pk.ProtocolVersion = 0 // the stores keep neither this nor Expiry
+				pk.PacketID = uint16(cl.State.Inflight.Len() + 1)
+				cl.restoreInflights([]packets.Packet{pk})
+				atomic.AddInt64(&s.Info.Inflight, 1)
+				h.stored[pk.PacketID] = topic
+			}
+			publish("expired", 1)
+			publish("valid", 60)
+
+			second := connectPeer(t, s, 5, "resumed", keepSession)
+			pk := second.read()
+			require.Equal(t, "valid", pk.TopicName)
+			second.puback(pk.PacketID)
+			second.ping()
+			require.Zero(t, atomic.LoadInt64(&s.Info.Inflight))
+			h.Lock()
+			defer h.Unlock()
+			require.Empty(t, h.stored)
+		})
+	}
+}

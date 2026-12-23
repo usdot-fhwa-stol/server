@@ -183,3 +183,21 @@ cleared the old ones, so a QoS 1 or 2 message published in between was lost.
 New QoS 1 and 2 publishes wait until the CONNACK is sent and the older messages are
 resent. Otherwise they could arrive before the CONNACK, or twice. The messages stay in
 the store during the move, and `Info.Inflight` still counts them.
+
+A waiting message that has expired, or is older than `MaximumMessageExpiryInterval`, is dropped instead of sent, also after a restart.
+Upstream sent it with a remaining lifetime of one second if the client came back before
+the next expiry sweep.
+
+### 15. Stored messages
+
+Whoever changes an inflight message also calls the storage hook, and these calls can
+finish in any order. A slow publisher or an old connection could put a completed message
+back in the store, and a restart then delivered it again. After each call, the server now
+checks whether the message has changed since, and corrects the store. It holds no lock
+during the call, so a slow store doesn't block other messages. A storage hook can
+therefore get `OnQosPublish` or `OnQosComplete` more than once for the same message.
+
+`OnQosPublish` gets the message as it is inflight, so `Expiry` is -1 while it waits.
+
+Once a session has ended, late publishers can't add messages to it any more. An
+acknowledgement that arrives while its message expires no longer creates a new entry.

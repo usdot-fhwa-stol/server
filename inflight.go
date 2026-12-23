@@ -14,6 +14,10 @@ import (
 	"github.com/usdot-fhwa-stol/server/v2/packets"
 )
 
+// inflightVersions numbers the inflight packets of all clients, so that a number is never
+// used twice, not even for the same packet id in a later session. See currentInflight.
+var inflightVersions atomic.Uint64
+
 // Inflight is a map of InflightMessage keyed on packet id.
 //
 // The client and the server number their messages independently, so both can use the
@@ -23,11 +27,11 @@ type Inflight struct {
 	sync.RWMutex
 	internal            map[uint16]packets.Packet // internal contains the inflight packets
 	order               map[uint16]uint64         // the position of each inflight packet in the order they were added
-	added               uint64                    // the last position in order
 	waiting             []uint16                  // ids of the publishes waiting for send quota, oldest first; their expiry is negative
 	received            map[uint16]struct{}       // ids of inbound QoS 2 publishes which share their id with an outbound message
 	resuming            bool                      // publishes wait until the resumed session has resent its messages
 	next                *Client                   // the connection that took over the messages, if any
+	ended               bool                      // the session has ended, and takes no more messages
 	receiveQuota        int32                     // remaining inbound qos quota for flow control
 	sendQuota           int32                     // remaining outbound qos quota for flow control
 	maximumReceiveQuota int32                     // maximum allowed receive quota
@@ -55,14 +59,26 @@ func isInbound(pk packets.Packet) bool {
 
 // Set adds or updates an inflight packet by packet id. It returns true if the packet
 // is a new entry. An acknowledgement never replaces a message to the client, and
-// nothing is added once another connection has taken over the messages.
+// nothing is added once another connection has taken over or the session has ended.
 func (i *Inflight) Set(m packets.Packet) bool {
 	i.Lock()
 	defer i.Unlock()
-	if i.next != nil {
+	if i.next != nil || i.ended {
 		return false
 	}
 	return i.set(m)
+}
+
+// replace puts an acknowledgement in place of the message or acknowledgement it answers.
+// It returns false if that is no longer inflight, for example because it just expired.
+func (i *Inflight) replace(m packets.Packet) bool {
+	i.Lock()
+	defer i.Unlock()
+	if have, ok := i.internal[m.PacketID]; !ok || isOutbound(have) != isOutbound(m) {
+		return false
+	}
+	i.set(m)
+	return true
 }
 
 // set is Set for callers which hold the lock.
@@ -80,8 +96,7 @@ func (i *Inflight) set(m packets.Packet) bool {
 	}
 
 	if !ok || have.FixedHeader.Type != m.FixedHeader.Type { // PUBRELs follow the order of their PUBRECs [MQTT-4.6.0-4]
-		i.added++
-		i.order[m.PacketID] = i.added
+		i.order[m.PacketID] = inflightVersions.Add(1)
 	}
 	if have.Expiry < 0 && m.Expiry >= 0 {
 		i.stopWaiting(m.PacketID)
@@ -94,17 +109,20 @@ func (i *Inflight) set(m packets.Packet) bool {
 
 // reserve adds a publish before it is ready to be sent. Until then it holds no send
 // quota, and nothing else sends it. If another connection has taken over the messages,
-// reserve adds nothing and returns that connection.
-func (i *Inflight) reserve(m packets.Packet) (isNew bool, next *Client) {
+// reserve adds nothing and returns that connection. It fails if the session has ended.
+func (i *Inflight) reserve(m packets.Packet) (isNew bool, next *Client, err error) {
 	i.Lock()
 	defer i.Unlock()
+	if i.ended {
+		return false, nil, packets.CodeDisconnect
+	}
 	if i.next != nil {
-		return false, i.next
+		return false, i.next, nil
 	}
 	m.Expiry = -1
 	isNew = i.set(m)
 	i.stopWaiting(m.PacketID)
-	return isNew, nil
+	return isNew, nil, nil
 }
 
 func (i *Inflight) stopWaiting(id uint16) {
@@ -140,7 +158,6 @@ func (i *Inflight) Clone() *Inflight {
 	defer i.RUnlock()
 	c.internal = maps.Clone(i.internal)
 	c.order = maps.Clone(i.order)
-	c.added = i.added
 	c.waiting = slices.Clone(i.waiting)
 	c.received = maps.Clone(i.received)
 	return c

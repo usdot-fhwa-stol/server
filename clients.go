@@ -315,14 +315,92 @@ func (cl *Client) NextPacketID() (i uint32, err error) {
 	}
 }
 
-// canReplay drops queued publishes whose read permission was revoked.
+// currentInflight finds the inflight message with this id, on this connection or on one
+// that replaced it, also if that is a new session. The version changes whenever another
+// message or acknowledgement takes the id, and is 0 if there is none.
+func (cl *Client) currentInflight(id uint16) (owner *Client, pk packets.Packet, version uint64) {
+	for {
+		inflight := cl.State.Inflight
+		inflight.RLock()
+		pk, ok := inflight.internal[id]
+		version, next, ended := inflight.order[id], inflight.next, inflight.ended
+		inflight.RUnlock()
+		if ended && cl.ops.clients != nil {
+			if current, exists := cl.ops.clients.Get(cl.ID); exists && current != cl {
+				next = current // it uses the same keys in the store
+			}
+		}
+		if ok || next == nil {
+			return cl, pk, version
+		}
+		cl = next
+	}
+}
+
+// storeInflight calls OnQosPublish for the inflight message with the id of pk, unless
+// it is already completed.
+func (cl *Client) storeInflight(pk packets.Packet) {
+	owner, current, version := cl.currentInflight(pk.PacketID)
+	if version == 0 {
+		return
+	}
+	cl.ops.hooks.OnQosPublish(owner, current, current.Created, 0)
+	cl.settleStore(pk, version)
+}
+
+// completeInflight calls OnQosComplete for a message that was removed from Inflight.
+func (cl *Client) completeInflight(pk packets.Packet) {
+	cl.ops.hooks.OnQosComplete(cl, pk)
+	cl.settleStore(pk, 0)
+}
+
+// dropInflight calls OnQosDropped for a message that was removed from Inflight.
+func (cl *Client) dropInflight(pk packets.Packet) {
+	cl.ops.hooks.OnQosDropped(cl, pk)
+	cl.settleStore(pk, 0)
+}
+
+// settleStore corrects the store if the message with the id of pk changed while a hook
+// stored the given version. The hooks run without a lock, so a slow store never blocks
+// other messages, but they can finish in any order. Whoever writes last also checks
+// last, so the store ends up with the current message.
+func (cl *Client) settleStore(pk packets.Packet, stored uint64) {
+	for {
+		owner, current, version := cl.currentInflight(pk.PacketID)
+		if version == stored {
+			return
+		}
+		if version == 0 {
+			cl.ops.hooks.OnQosComplete(cl, pk)
+		} else {
+			cl.ops.hooks.OnQosPublish(owner, current, current.Created, 0)
+		}
+		stored = version
+	}
+}
+
+// inflightExpired reports whether an inflight message has expired. Publishes which wait
+// or come from the store have no Expiry, only the interval from the publisher.
+func inflightExpired(pk packets.Packet, now, maximumExpiry int64) bool {
+	if pk.FixedHeader.Type == packets.Publish && pk.Expiry <= 0 {
+		interval := minimum(maximumExpiry, int64(pk.Properties.MessageExpiryInterval))
+		return interval > 0 && pk.Created+interval < now
+	}
+	return pk.ProtocolVersion == 5 && pk.Expiry > 0 && pk.Expiry < now // [MQTT-3.3.2-5]
+}
+
+// canReplay drops queued publishes which expired or whose read permission was revoked.
 // Acknowledgement packets must still complete their QoS handshakes.
 func (cl *Client) canReplay(pk packets.Packet) bool {
-	if pk.FixedHeader.Type != packets.Publish || cl.ops.hooks.OnACLCheck(cl, pk.TopicName, false) {
+	if pk.FixedHeader.Type != packets.Publish {
+		return true
+	}
+	expired := inflightExpired(pk, time.Now().Unix(), cl.ops.options.Capabilities.MaximumMessageExpiryInterval)
+	if !expired && cl.ops.hooks.OnACLCheck(cl, pk.TopicName, false) {
 		return true
 	}
 	if cl.State.Inflight.deleteOutbound(pk.PacketID) {
-		cl.ops.hooks.OnQosDropped(cl, pk)
+		cl.dropInflight(pk)
 		atomic.AddInt64(&cl.ops.info.Inflight, -1)
 	}
 	return false
@@ -415,7 +493,6 @@ func (cl *Client) moveInflights(next *Client) {
 	to.internal, from.internal = from.internal, map[uint16]packets.Packet{}
 	to.order, from.order = from.order, map[uint16]uint64{}
 	to.received, from.received = from.received, map[uint16]struct{}{}
-	to.added = from.added
 	to.resuming = true
 	to.Unlock()
 	to.reserveSendQuota()
@@ -436,7 +513,7 @@ func (cl *Client) ResendInflightMessages(force bool) error {
 			tk.FixedHeader.Dup = true // [MQTT-3.3.1-1] [MQTT-3.3.1-3]
 		}
 
-		cl.ops.hooks.OnQosPublish(cl, tk, tk.Created, 0) // also stores it for the new owner of the session
+		cl.storeInflight(tk) // for the new owner of the session
 		if waiting {
 			continue
 		}
@@ -447,7 +524,7 @@ func (cl *Client) ResendInflightMessages(force bool) error {
 
 		if tk.FixedHeader.Type == packets.Puback || tk.FixedHeader.Type == packets.Pubcomp {
 			if ok := cl.State.Inflight.deleteInbound(tk.PacketID); ok {
-				cl.ops.hooks.OnQosComplete(cl, tk)
+				cl.completeInflight(tk)
 				atomic.AddInt64(&cl.ops.info.Inflight, -1)
 			}
 		}
@@ -460,11 +537,15 @@ func (cl *Client) ResendInflightMessages(force bool) error {
 	return nil
 }
 
-// ClearInflights deletes all inflight messages for the client, e.g. for a disconnected user with a clean session.
+// ClearInflights deletes all inflight messages for the client because its session ends.
+// Publishers that still use this client can't add any more.
 func (cl *Client) ClearInflights() {
+	cl.State.Inflight.Lock()
+	cl.State.Inflight.ended = true
+	cl.State.Inflight.Unlock()
 	for _, tk := range cl.State.Inflight.GetAll(false) {
 		if ok := cl.State.Inflight.Delete(tk.PacketID); ok {
-			cl.ops.hooks.OnQosDropped(cl, tk)
+			cl.dropInflight(tk)
 			atomic.AddInt64(&cl.ops.info.Inflight, -1)
 		}
 	}
@@ -474,10 +555,7 @@ func (cl *Client) ClearInflights() {
 func (cl *Client) ClearExpiredInflights(now, maximumExpiry int64) []uint16 {
 	deleted := []uint16{}
 	for _, tk := range cl.State.Inflight.GetAll(false) {
-		if tk.Expiry < 0 && tk.Properties.MessageExpiryInterval > 0 { // waiting messages expire too
-			tk.Expiry = tk.Created + int64(tk.Properties.MessageExpiryInterval)
-		}
-		expired := tk.ProtocolVersion == 5 && tk.Expiry > 0 && tk.Expiry < now // [MQTT-3.3.2-5]
+		expired := inflightExpired(tk, now, maximumExpiry)
 
 		// If the maximum message expiry interval is set (greater than 0), and the message
 		// retention period exceeds the maximum expiry, the message will be forcibly removed.
@@ -489,7 +567,7 @@ func (cl *Client) ClearExpiredInflights(now, maximumExpiry int64) []uint16 {
 				remove = cl.State.Inflight.deleteInbound
 			}
 			if remove(tk.PacketID) {
-				cl.ops.hooks.OnQosDropped(cl, tk)
+				cl.dropInflight(tk)
 				atomic.AddInt64(&cl.ops.info.Inflight, -1)
 				deleted = append(deleted, tk.PacketID)
 			}
