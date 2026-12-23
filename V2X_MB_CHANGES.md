@@ -119,7 +119,7 @@ connection is blocked doesn't block the publisher.
 
 A new connection has 10 seconds to send CONNECT, including the TLS handshake. Once
 the client is accepted, the keepalive deadline applies instead, or none if the
-keepalive is 0. Writing a refusal therefore can't block for longer. `Close` also ends
+keepalive is 0. Writing a refusal can also take at most 10 seconds. `Close` also ends
 connections that have not finished connecting and refuses new ones.
 
 ### 10. Topic aliases

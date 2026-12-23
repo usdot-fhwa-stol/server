@@ -748,6 +748,9 @@ func (s *Server) inheritClientSession(pk packets.Packet, cl *Client) bool {
 
 // SendConnack returns a Connack packet to a client.
 func (s *Server) SendConnack(cl *Client, reason packets.Code, present bool, properties *packets.Properties) error {
+	if reason != packets.CodeSuccess && cl.Net.Conn != nil {
+		_ = cl.Net.Conn.SetDeadline(time.Now().Add(connectTimeout)) // slow hooks may have used up the first one
+	}
 	if properties == nil {
 		properties = &packets.Properties{
 			ReceiveMaximum: s.Options.Capabilities.ReceiveMaximum,

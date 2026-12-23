@@ -626,9 +626,31 @@ func TestRefusalKeepsConnectDeadline(t *testing.T) {
 		p := &testPeer{Client: s.NewClient(remote, "peer", "peer", false), t: t}
 		p.send(connectPacket("car", nil)) // keepalive 0, and never reads the CONNACK
 		require.Error(t, waitErr(t, done))
-		require.Len(t, conn.set, 1)
+		require.NotContains(t, conn.set, time.Duration(0))
 		p.Stop(nil)
 	}
+}
+
+// slowHook takes longer than the connect deadline and then refuses the client.
+type slowHook struct{ HookBase }
+
+func (*slowHook) ID() string           { return "slow" }
+func (*slowHook) Provides(b byte) bool { return b == OnConnect }
+func (*slowHook) OnConnect(*Client, packets.Packet) error {
+	time.Sleep(150 * time.Millisecond)
+	return packets.ErrServerBusy
+}
+
+func TestRefusalAfterSlowHookIsSent(t *testing.T) {
+	s := newPeerServer(t)
+	require.NoError(t, s.AddHook(&slowHook{}, nil))
+	local, remote := net.Pipe()
+	go func() { _ = s.EstablishConnection("test", &deadlineConn{Conn: local, limit: 100 * time.Millisecond}) }()
+	p := &testPeer{Client: s.NewClient(remote, "peer", "peer", false), t: t}
+	defer p.Stop(nil)
+	p.Properties.ProtocolVersion = 5
+	p.send(connectPacket("car", nil))
+	require.Equal(t, packets.ErrServerBusy.Code, p.read().ReasonCode)
 }
 
 func TestCloseEndsConnectionsWithoutConnect(t *testing.T) {
