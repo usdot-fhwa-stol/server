@@ -718,8 +718,9 @@ func (s *Server) inheritClientSession(pk packets.Packet, cl *Client) bool {
 		}
 
 		existing.State.isTakenOver.Store(true)
-		if existing.State.Inflight.Len() > 0 {
-			cl.State.Inflight = existing.State.Inflight.Clone() // [MQTT-3.1.2-5]
+		if inflight := existing.State.Inflight.Clone(); len(inflight.internal)+len(inflight.received) > 0 {
+			cl.State.Inflight = inflight // [MQTT-3.1.2-5]
+			atomic.StoreUint32(&cl.State.packetID, atomic.LoadUint32(&existing.State.packetID))
 			if cl.State.Inflight.maximumReceiveQuota == 0 && cl.ops.options.Capabilities.ReceiveMaximum != 0 {
 				cl.State.Inflight.ResetReceiveQuota(int32(cl.ops.options.Capabilities.ReceiveMaximum)) // server receive max per client
 				cl.State.Inflight.ResetSendQuota(int32(cl.Properties.Props.ReceiveMaximum))            // client receive max
@@ -865,18 +866,7 @@ func (s *Server) processPacket(cl *Client, pk packets.Packet) error {
 		return err
 	}
 
-	for cl.State.Inflight.Len() > 0 && atomic.LoadInt32(&cl.State.Inflight.sendQuota) > 0 {
-		next, ok := cl.State.Inflight.NextImmediate()
-		if !ok {
-			break
-		}
-		if cl.canReplay(next) {
-			if cl.startDelayed(&next) {
-				_ = cl.WritePacket(next)
-			}
-			break
-		}
-	}
+	cl.sendDelayed() // the packet may have freed send quota
 
 	return nil
 }
@@ -1051,14 +1041,12 @@ func (s *Server) processPublish(cl *Client, pk packets.Packet) error {
 	}
 
 	if !cl.Net.Inline {
-		if pki, ok := cl.State.Inflight.Get(pk.PacketID); ok {
-			if pki.FixedHeader.Type == packets.Pubrec { // [MQTT-4.3.3-10]
-				ack := s.buildAck(pk.PacketID, packets.Pubrec, 0, pk.Properties, packets.ErrPacketIdentifierInUse)
-				return cl.WritePacket(ack)
-			}
-			if ok := cl.State.Inflight.Delete(pk.PacketID); ok { // [MQTT-4.3.2-5]
-				atomic.AddInt64(&s.Info.Inflight, -1)
-			}
+		if cl.State.Inflight.awaitsPubrel(pk.PacketID) { // [MQTT-4.3.3-10]
+			ack := s.buildAck(pk.PacketID, packets.Pubrec, 0, pk.Properties, packets.ErrPacketIdentifierInUse)
+			return cl.WritePacket(ack)
+		}
+		if ok := cl.State.Inflight.deleteInbound(pk.PacketID); ok { // [MQTT-4.3.2-5]
+			atomic.AddInt64(&s.Info.Inflight, -1)
 		}
 	}
 
@@ -1118,11 +1106,11 @@ func (s *Server) processPublish(cl *Client, pk packets.Packet) error {
 	}
 
 	if pk.FixedHeader.Qos == 1 {
-		if ok := cl.State.Inflight.Delete(ack.PacketID); ok {
+		if ok := cl.State.Inflight.deleteInbound(ack.PacketID); ok {
 			atomic.AddInt64(&s.Info.Inflight, -1)
+			s.hooks.OnQosComplete(cl, ack)
 		}
 		cl.State.Inflight.IncreaseReceiveQuota()
-		s.hooks.OnQosComplete(cl, ack)
 	}
 
 	s.publishToSubscribers(pk)
@@ -1228,6 +1216,8 @@ func (s *Server) publishToClient(cl *Client, sub packets.Subscription, pk packet
 		}
 	}
 
+	open := cl.Net.Conn != nil && !cl.Closed()
+	queued := false
 	if out.FixedHeader.Qos > 0 {
 		if cl.State.Inflight.Len() >= int(s.Options.Capabilities.MaximumInflight) {
 			// add hook?
@@ -1244,40 +1234,51 @@ func (s *Server) publishToClient(cl *Client, sub packets.Subscription, pk packet
 			return out, packets.ErrQuotaExceeded
 		}
 
-		out.PacketID = uint16(i) // [MQTT-2.2.1-4]
-		hasQuota := cl.State.Inflight.takeSendQuota()
-
-		if ok := cl.State.Inflight.Set(out); ok { // [MQTT-4.3.2-3] [MQTT-4.3.3-3]
+		out.PacketID = uint16(i)                      // [MQTT-2.2.1-4]
+		if ok := cl.State.Inflight.reserve(out); ok { // [MQTT-4.3.2-3] [MQTT-4.3.3-3]
 			atomic.AddInt64(&s.Info.Inflight, 1)
-			s.hooks.OnQosPublish(cl, out, out.Created, 0)
 		}
+		s.hooks.OnQosPublish(cl, out, out.Created, 0) // before the client can acknowledge it
 
-		if !hasQuota {
+		// One lock covers taking quota and marking or queueing the publish. An
+		// acknowledgement either frees its quota first or finds this publish waiting,
+		// and no newer publish gets ahead of it.
+		inflight := cl.State.Inflight
+		inflight.Lock()
+		if _, ok := inflight.internal[out.PacketID]; !ok {
+			inflight.Unlock()
+			return out, packets.CodeDisconnect // the session ended or was taken over
+		}
+		waiting := len(inflight.waiting) > 0 || !inflight.takeSendQuota()
+		if waiting {
 			out.Expiry = -1
-			cl.State.Inflight.Set(out)
+			inflight.waiting = append(inflight.waiting, out.PacketID)
+		} else {
+			inflight.set(out)
+		}
+		queued = !waiting && open && cl.enqueue(&out)
+		inflight.Unlock()
+
+		if waiting {
 			return out, nil
 		}
 	}
 
-	if cl.Net.Conn == nil || cl.Closed() {
+	if !open {
 		return out, packets.CodeDisconnect
 	}
 
-	select {
-	case cl.State.outbound <- &out:
-		atomic.AddInt32(&cl.State.outboundQty, 1)
-		if pk.FixedHeader.Retain {
-			s.hooks.OnRetainPublished(cl, pk)
-		}
-	default:
+	if !queued && (out.FixedHeader.Qos > 0 || !cl.enqueue(&out)) {
 		atomic.AddInt64(&s.Info.MessagesDropped, 1)
 		cl.ops.hooks.OnPublishDropped(cl, pk)
-		if out.FixedHeader.Qos > 0 && cl.State.Inflight.Delete(out.PacketID) {
+		if out.FixedHeader.Qos > 0 && cl.State.Inflight.deleteOutbound(out.PacketID) {
 			atomic.AddInt64(&s.Info.Inflight, -1)
-			cl.State.Inflight.IncreaseSendQuota()
 			s.hooks.OnQosDropped(cl, out)
 		}
 		return out, packets.ErrPendingClientWritesExceeded
+	}
+	if pk.FixedHeader.Retain {
+		s.hooks.OnRetainPublished(cl, pk)
 	}
 
 	return out, nil
@@ -1332,12 +1333,8 @@ func (s *Server) buildAck(packetID uint16, pkt, qos byte, properties packets.Pro
 
 // processPuback processes a Puback packet, denoting completion of a QOS 1 packet sent from the server.
 func (s *Server) processPuback(cl *Client, pk packets.Packet) error {
-	if _, ok := cl.State.Inflight.Get(pk.PacketID); !ok {
-		return nil // omit, but would be packets.ErrPacketIdentifierNotFound
-	}
-
-	if ok := cl.State.Inflight.Delete(pk.PacketID); ok { // [MQTT-4.3.2-5]
-		cl.State.Inflight.IncreaseSendQuota()
+	// An unknown packet ID is omitted, but would be packets.ErrPacketIdentifierNotFound.
+	if ok := cl.State.Inflight.deleteOutbound(pk.PacketID); ok { // [MQTT-4.3.2-5]
 		atomic.AddInt64(&s.Info.Inflight, -1)
 		s.hooks.OnQosComplete(cl, pk)
 	}
@@ -1347,13 +1344,12 @@ func (s *Server) processPuback(cl *Client, pk packets.Packet) error {
 
 // processPubrec processes a Pubrec packet, denoting receipt of a QOS 2 packet sent from the server.
 func (s *Server) processPubrec(cl *Client, pk packets.Packet) error {
-	if _, ok := cl.State.Inflight.Get(pk.PacketID); !ok { // [MQTT-4.3.3-7] [MQTT-4.3.3-13]
+	if pki, ok := cl.State.Inflight.Get(pk.PacketID); !ok || isInbound(pki) { // [MQTT-4.3.3-7] [MQTT-4.3.3-13]
 		return cl.WritePacket(s.buildAck(pk.PacketID, packets.Pubrel, 1, pk.Properties, packets.ErrPacketIdentifierNotFound))
 	}
 
 	if pk.ReasonCode >= packets.ErrUnspecifiedError.Code || !pk.ReasonCodeValid() { // [MQTT-4.3.3-4]
-		if ok := cl.State.Inflight.Delete(pk.PacketID); ok {
-			cl.State.Inflight.IncreaseSendQuota() // 4.9 Flow Control
+		if ok := cl.State.Inflight.deleteOutbound(pk.PacketID); ok { // 4.9 Flow Control
 			atomic.AddInt64(&s.Info.Inflight, -1)
 		}
 		cl.ops.hooks.OnQosDropped(cl, pk)
@@ -1368,15 +1364,15 @@ func (s *Server) processPubrec(cl *Client, pk packets.Packet) error {
 
 // processPubrel processes a Pubrel packet, denoting completion of a QOS 2 packet sent from the client.
 func (s *Server) processPubrel(cl *Client, pk packets.Packet) error {
-	if _, ok := cl.State.Inflight.Get(pk.PacketID); !ok { // [MQTT-4.3.3-7] [MQTT-4.3.3-13]
+	if !cl.State.Inflight.hasInbound(pk.PacketID) { // [MQTT-4.3.3-7] [MQTT-4.3.3-13]
 		return cl.WritePacket(s.buildAck(pk.PacketID, packets.Pubcomp, 0, pk.Properties, packets.ErrPacketIdentifierNotFound))
 	}
 
 	if pk.ReasonCode >= packets.ErrUnspecifiedError.Code || !pk.ReasonCodeValid() { // [MQTT-4.3.3-9]
-		if ok := cl.State.Inflight.Delete(pk.PacketID); ok {
+		if ok := cl.State.Inflight.deleteInbound(pk.PacketID); ok {
 			atomic.AddInt64(&s.Info.Inflight, -1)
+			cl.ops.hooks.OnQosDropped(cl, pk)
 		}
-		cl.ops.hooks.OnQosDropped(cl, pk)
 		return nil
 	}
 
@@ -1388,9 +1384,8 @@ func (s *Server) processPubrel(cl *Client, pk packets.Packet) error {
 		return err
 	}
 
-	cl.State.Inflight.IncreaseReceiveQuota()             // +1 RECV QUOTA
-	cl.State.Inflight.IncreaseSendQuota()                // +1 SENT QUOTA
-	if ok := cl.State.Inflight.Delete(pk.PacketID); ok { // [MQTT-4.3.3-12]
+	cl.State.Inflight.IncreaseReceiveQuota()                    // +1 RECV QUOTA
+	if ok := cl.State.Inflight.deleteInbound(pk.PacketID); ok { // [MQTT-4.3.3-12]
 		atomic.AddInt64(&s.Info.Inflight, -1)
 		s.hooks.OnQosComplete(cl, pk)
 	}
@@ -1401,9 +1396,8 @@ func (s *Server) processPubrel(cl *Client, pk packets.Packet) error {
 // processPubcomp processes a Pubcomp packet, denoting completion of a QOS 2 packet sent from the server.
 func (s *Server) processPubcomp(cl *Client, pk packets.Packet) error {
 	// regardless of whether the pubcomp is a success or failure, we end the qos flow, delete inflight, and restore the quotas.
-	cl.State.Inflight.IncreaseReceiveQuota() // +1 RECV QUOTA
-	cl.State.Inflight.IncreaseSendQuota()    // +1 SENT QUOTA
-	if ok := cl.State.Inflight.Delete(pk.PacketID); ok {
+	if ok := cl.State.Inflight.deleteOutbound(pk.PacketID); ok { // +1 SENT QUOTA
+		cl.State.Inflight.IncreaseReceiveQuota() // +1 RECV QUOTA
 		atomic.AddInt64(&s.Info.Inflight, -1)
 		s.hooks.OnQosComplete(cl, pk)
 	}
@@ -1415,7 +1409,7 @@ func (s *Server) processPubcomp(cl *Client, pk packets.Packet) error {
 func (s *Server) processSubscribe(cl *Client, pk packets.Packet) error {
 	pk = s.hooks.OnSubscribe(cl, pk)
 	code := packets.CodeSuccess
-	if _, ok := cl.State.Inflight.Get(pk.PacketID); ok {
+	if cl.State.Inflight.awaitsPubrel(pk.PacketID) {
 		code = packets.ErrPacketIdentifierInUse
 	}
 
@@ -1489,7 +1483,7 @@ func (s *Server) processSubscribe(cl *Client, pk packets.Packet) error {
 // processUnsubscribe processes an unsubscribe packet.
 func (s *Server) processUnsubscribe(cl *Client, pk packets.Packet) error {
 	code := packets.CodeSuccess
-	if _, ok := cl.State.Inflight.Get(pk.PacketID); ok {
+	if cl.State.Inflight.awaitsPubrel(pk.PacketID) {
 		code = packets.ErrPacketIdentifierInUse
 	}
 
@@ -1932,12 +1926,16 @@ func (s *Server) loadClients(v []storage.Client) {
 
 // loadInflight restores inflight messages from the datastore.
 func (s *Server) loadInflight(v []storage.Message) {
+	stored := map[*Client][]packets.Packet{}
 	for _, msg := range v {
 		if client, ok := s.Clients.Get(msg.Client); ok {
-			client.State.Inflight.Set(msg.ToPacket())
+			stored[client] = append(stored[client], msg.ToPacket())
 		} else {
 			s.hooks.OnQosDropped(s.NewClient(nil, "", msg.Client, false), msg.ToPacket())
 		}
+	}
+	for client, pks := range stored {
+		client.restoreInflights(pks)
 	}
 }
 

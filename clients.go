@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -202,9 +203,21 @@ func (cl *Client) WriteLoop() {
 				cl.ops.log.Debug("failed publishing packet", "error", err, "client", cl.ID, "packet", pk)
 			}
 			atomic.AddInt32(&cl.State.outboundQty, -1)
+			cl.sendDelayed() // the queue may have had no space when send quota became available
 		case <-cl.State.open.Done():
 			return
 		}
+	}
+}
+
+// enqueue hands a packet to the write loop. It returns false if the queue is full.
+func (cl *Client) enqueue(pk *packets.Packet) bool {
+	select {
+	case cl.State.outbound <- pk:
+		atomic.AddInt32(&cl.State.outboundQty, 1)
+		return true
+	default:
+		return false
 	}
 }
 
@@ -308,21 +321,41 @@ func (cl *Client) canReplay(pk packets.Packet) bool {
 	if pk.FixedHeader.Type != packets.Publish || cl.ops.hooks.OnACLCheck(cl, pk.TopicName, false) {
 		return true
 	}
-	if cl.State.Inflight.Delete(pk.PacketID) {
+	if cl.State.Inflight.deleteOutbound(pk.PacketID) {
 		cl.ops.hooks.OnQosDropped(cl, pk)
 		atomic.AddInt64(&cl.ops.info.Inflight, -1)
-		if holdsSendQuota(pk) {
-			cl.State.Inflight.IncreaseSendQuota()
-		}
 	}
 	return false
 }
 
-// startDelayed takes send quota for a publish that was waiting for it. The
-// publish stays inflight until the client acknowledges it, so its real expiry
-// replaces the marker. It returns false if there is still no quota.
-func (cl *Client) startDelayed(pk *packets.Packet) bool {
-	if !cl.State.Inflight.takeSendQuota() {
+// sendDelayed hands the publishes waiting for send quota to the write loop, oldest
+// first, until the quota runs out or the queue is half full. It never blocks.
+func (cl *Client) sendDelayed() {
+	for !cl.Closed() {
+		next, ok := cl.State.Inflight.NextImmediate()
+		if !ok || !cl.State.Inflight.hasSendQuota() {
+			return
+		}
+		if cl.canReplay(next) && !cl.startDelayed(next) {
+			return
+		}
+	}
+}
+
+// startDelayed takes send quota for the oldest waiting publish and hands it to the
+// write loop. The publish stays inflight until the client acknowledges it, so its
+// real expiry replaces the marker. It returns false if there is no quota or no space
+// in the queue. The lock keeps newer publishes from getting into the queue first.
+func (cl *Client) startDelayed(pk packets.Packet) bool {
+	inflight := cl.State.Inflight
+	inflight.Lock()
+	defer inflight.Unlock()
+
+	if len(inflight.waiting) == 0 || inflight.waiting[0] != pk.PacketID {
+		return true // another goroutine was faster
+	}
+	// Leave half of the queue to new messages, which are dropped if it is full.
+	if len(cl.State.outbound) > cap(cl.State.outbound)/2 || !inflight.takeSendQuota() {
 		return false
 	}
 	pk.Expiry = 0
@@ -330,8 +363,43 @@ func (cl *Client) startDelayed(pk *packets.Packet) bool {
 		int64(pk.Properties.MessageExpiryInterval)); ttl > 0 {
 		pk.Expiry = pk.Created + ttl
 	}
-	cl.State.Inflight.Set(*pk)
+	if !cl.enqueue(&pk) {
+		inflight.IncreaseSendQuota()
+		return false
+	}
+	inflight.set(pk)
 	return true
+}
+
+// restoreInflights adds stored messages in the order they were queued. The store keeps
+// no order, but packet ids are handed out in sequence, so the oldest message is the
+// one after the largest gap.
+func (cl *Client) restoreInflights(pks []packets.Packet) {
+	outbound := make([]packets.Packet, 0, len(pks))
+	for _, pk := range pks {
+		if isInbound(pk) {
+			cl.State.Inflight.Set(pk) // the client chose this id
+		} else {
+			outbound = append(outbound, pk)
+		}
+	}
+	if len(outbound) == 0 {
+		return
+	}
+
+	sort.Slice(outbound, func(a, b int) bool { return outbound[a].PacketID < outbound[b].PacketID })
+	previous := int(outbound[len(outbound)-1].PacketID) - int(cl.ops.options.Capabilities.maximumPacketID)
+	oldest, largest := 0, 0
+	for i, pk := range outbound {
+		if gap := int(pk.PacketID) - previous; gap > largest {
+			oldest, largest = i, gap
+		}
+		previous = int(pk.PacketID)
+	}
+	for _, pk := range append(outbound[oldest:], outbound[:oldest]...) {
+		cl.State.Inflight.Set(pk)
+		atomic.StoreUint32(&cl.State.packetID, uint32(pk.PacketID)) // continue the sequence
+	}
 }
 
 // ResendInflightMessages attempts to resend any pending inflight messages to connected clients.
@@ -341,13 +409,11 @@ func (cl *Client) ResendInflightMessages(force bool) error {
 	}
 
 	for _, tk := range cl.State.Inflight.GetAll(false) {
-		if !cl.canReplay(tk) {
+		waiting := tk.Expiry < 0 // sendDelayed checks and sends these
+		if !waiting && !cl.canReplay(tk) {
 			continue
 		}
-		waiting := false
-		if tk.Expiry < 0 {
-			waiting = !cl.startDelayed(&tk)
-		} else if tk.FixedHeader.Type == packets.Publish {
+		if !waiting && tk.FixedHeader.Type == packets.Publish {
 			tk.FixedHeader.Dup = true // [MQTT-3.3.1-1] [MQTT-3.3.1-3]
 		}
 
@@ -361,12 +427,13 @@ func (cl *Client) ResendInflightMessages(force bool) error {
 		}
 
 		if tk.FixedHeader.Type == packets.Puback || tk.FixedHeader.Type == packets.Pubcomp {
-			if ok := cl.State.Inflight.Delete(tk.PacketID); ok {
+			if ok := cl.State.Inflight.deleteInbound(tk.PacketID); ok {
 				cl.ops.hooks.OnQosComplete(cl, tk)
 				atomic.AddInt64(&cl.ops.info.Inflight, -1)
 			}
 		}
 	}
+	cl.sendDelayed()
 
 	return nil
 }
@@ -392,16 +459,18 @@ func (cl *Client) ClearExpiredInflights(now, maximumExpiry int64) []uint16 {
 		enforced := maximumExpiry > 0 && now-tk.Created > maximumExpiry
 
 		if expired || enforced {
-			if ok := cl.State.Inflight.Delete(tk.PacketID); ok {
+			remove := cl.State.Inflight.deleteOutbound
+			if isInbound(tk) {
+				remove = cl.State.Inflight.deleteInbound
+			}
+			if remove(tk.PacketID) {
 				cl.ops.hooks.OnQosDropped(cl, tk)
 				atomic.AddInt64(&cl.ops.info.Inflight, -1)
-				if holdsSendQuota(tk) {
-					cl.State.Inflight.IncreaseSendQuota()
-				}
 				deleted = append(deleted, tk.PacketID)
 			}
 		}
 	}
+	cl.sendDelayed() // expired messages may have freed send quota
 
 	return deleted
 }

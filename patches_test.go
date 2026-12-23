@@ -367,6 +367,7 @@ func connectPeer(t *testing.T, s *Server, version byte, id string, change func(*
 }
 
 func (p *testPeer) send(pk packets.Packet) {
+	require.NoError(p.t, p.Net.Conn.SetWriteDeadline(time.Now().Add(5*time.Second)))
 	require.NoError(p.t, p.WritePacket(pk))
 }
 
@@ -1098,6 +1099,272 @@ func TestSessionExpiryInDisconnectIsLimited(t *testing.T) {
 		}))
 		require.Equal(t, expected, cl.Properties.Props.SessionExpiryInterval)
 	}
+}
+
+func (p *testPeer) publishQos2(id uint16) packets.Packet {
+	p.send(packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 2}, PacketID: id, TopicName: "up"})
+	return p.read()
+}
+
+func (p *testPeer) pubrel(id uint16) packets.Packet {
+	p.send(packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Pubrel, Qos: 1}, PacketID: id})
+	return p.read()
+}
+
+func TestOnlyOutboundMessagesRestoreSendQuota(t *testing.T) {
+	s := newPeerServer(t)
+	p, _ := connectOneAtATime(t, s)
+	s.Topics.Subscribe("car", packets.Subscription{Filter: "down", Qos: 1})
+	publishQos1(s, "down")
+	first := p.read()
+	publishQos1(s, "down")
+
+	require.Equal(t, packets.Pubrec, p.publishQos2(100).FixedHeader.Type)
+	require.Equal(t, packets.Pubcomp, p.pubrel(100).FixedHeader.Type)
+	p.ping() // the second message still waits
+	p.send(packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Pubcomp}, PacketID: 200})
+	p.ping()
+
+	p.puback(first.PacketID)
+	require.Equal(t, packets.Publish, p.read().FixedHeader.Type)
+}
+
+// qosHook records which inflight messages a storage hook would hold.
+type qosHook struct {
+	HookBase
+	sync.Mutex
+	publishing func(packets.Packet)
+	stored     map[uint16]string
+}
+
+func (h *qosHook) ID() string { return "qos-hook" }
+
+func (h *qosHook) Provides(b byte) bool {
+	return b == OnQosPublish || b == OnQosComplete || b == OnQosDropped
+}
+
+func (h *qosHook) OnQosPublish(_ *Client, pk packets.Packet, _ int64, _ int) {
+	if h.publishing != nil {
+		h.publishing(pk)
+	}
+	h.Lock()
+	defer h.Unlock()
+	h.stored[pk.PacketID] = pk.TopicName
+}
+
+func (h *qosHook) OnQosComplete(_ *Client, pk packets.Packet) {
+	h.Lock()
+	defer h.Unlock()
+	delete(h.stored, pk.PacketID)
+}
+
+func (h *qosHook) OnQosDropped(cl *Client, pk packets.Packet) { h.OnQosComplete(cl, pk) }
+
+func (h *qosHook) topic(id uint16) string {
+	h.Lock()
+	defer h.Unlock()
+	return h.stored[id]
+}
+
+func TestAcknowledgementWhileNextPublishIsStored(t *testing.T) {
+	s := newPeerServer(t)
+	h := &qosHook{stored: map[uint16]string{}}
+	require.NoError(t, s.AddHook(h, nil))
+	p, _ := connectOneAtATime(t, s)
+	s.Topics.Subscribe("car", packets.Subscription{Filter: "#", Qos: 1})
+	publishQos1(s, "first")
+	first := p.read()
+	h.publishing = func(packets.Packet) {
+		p.puback(first.PacketID)
+		p.ping()
+		time.Sleep(20 * time.Millisecond) // until the server is done with the ping as well
+	}
+	publishQos1(s, "second")
+	require.Equal(t, "second", p.read().TopicName)
+}
+
+func TestPubrelKeepsOutboundMessage(t *testing.T) {
+	for _, reason := range []byte{0, packets.ErrPacketIdentifierNotFound.Code} {
+		s := newPeerServer(t)
+		p, cl := connectOneAtATime(t, s)
+		s.Topics.Subscribe("car", packets.Subscription{Filter: "down", Qos: 2})
+		s.publishToSubscribers(packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 2}, TopicName: "down"})
+		id := p.read().PacketID
+
+		p.send(packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Pubrel, Qos: 1}, PacketID: id, ReasonCode: reason})
+		ack := p.read()
+		require.Equal(t, packets.Pubcomp, ack.FixedHeader.Type)
+		require.Equal(t, packets.ErrPacketIdentifierNotFound.Code, ack.ReasonCode)
+		pk, ok := cl.State.Inflight.Get(id)
+		require.True(t, ok)
+		require.Equal(t, "down", pk.TopicName)
+	}
+}
+
+func TestDelayedPublishesKeepTheirOrder(t *testing.T) {
+	s := newPeerServer(t)
+	p, cl := connectOneAtATime(t, s)
+	sub := packets.Subscription{Filter: "#", Qos: 1}
+	s.Topics.Subscribe("car", sub)
+	cl.State.Subscriptions.Add(sub.Filter, sub)
+	atomic.StoreUint32(&cl.State.packetID, 65530) // the packet IDs wrap around
+	now := time.Now().Unix()
+	published := 0
+	publish := func(n int) {
+		for ; n > 0; n-- {
+			// A retained message can be older than the ones queued before it.
+			s.publishToSubscribers(packets.Packet{
+				FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1},
+				TopicName:   strconv.Itoa(published),
+				Created:     now - int64(published%3),
+			})
+			published++
+		}
+	}
+	received := 0
+	receive := func(n int, dup bool) {
+		for ; n > 0; n-- {
+			pk := p.read()
+			require.Equal(t, strconv.Itoa(received), pk.TopicName)
+			require.Equal(t, dup, pk.FixedHeader.Dup)
+			dup = false
+			p.puback(pk.PacketID)
+			received++
+		}
+	}
+
+	publish(20)
+	receive(8, false)
+	require.Equal(t, "8", p.read().TopicName) // not acknowledged, so it is sent again
+	p.Stop(nil)
+	waitErr(t, p.done)
+	publish(5)
+	p, _ = connectOneAtATime(t, s)
+	publish(5)
+	receive(22, true)
+	p.ping()
+}
+
+func TestDelayedPublishesKeepTheirOrderUnderLoad(t *testing.T) {
+	s := newPeerServer(t)
+	s.Options.Capabilities.MaximumClientWritesPending = 4
+	p := connectPeer(t, s, 5, "car", func(pk *packets.Packet) { pk.Properties.ReceiveMaximum = 3 })
+	s.Topics.Subscribe("car", packets.Subscription{Filter: "#", Qos: 1})
+	const messages = 2000
+	go func() {
+		for i := 0; i < messages; i++ {
+			publishQos1(s, strconv.Itoa(i))
+		}
+	}()
+	for i := 0; i < messages; i++ {
+		pk := p.read()
+		require.Equal(t, strconv.Itoa(i), pk.TopicName)
+		p.puback(pk.PacketID)
+	}
+	p.ping()
+	require.Zero(t, atomic.LoadInt64(&s.Info.Inflight))
+}
+
+func TestExpiredMessageReleasesDelayedPublish(t *testing.T) {
+	s := newPeerServer(t)
+	p, cl := connectOneAtATime(t, s)
+	s.Topics.Subscribe("car", packets.Subscription{Filter: "#", Qos: 1})
+	now := time.Now().Unix()
+	s.publishToSubscribers(packets.Packet{
+		ProtocolVersion: 5, FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1}, TopicName: "expires", Expiry: now + 10,
+	})
+	require.Equal(t, "expires", p.read().TopicName)
+	publishQos1(s, "waiting")
+	require.Len(t, cl.ClearExpiredInflights(now+11, 0), 1)
+	require.Equal(t, "waiting", p.read().TopicName)
+}
+
+func TestRestoredMessagesKeepTheirOrder(t *testing.T) {
+	s := newServer()
+	defer s.Close()
+	cl := s.NewClient(nil, "test", "car", false)
+	s.Clients.Add(cl)
+	var stored []storage.Message
+	for _, id := range []uint16{3, 65535, 1, 65534, 2} {
+		stored = append(stored, storage.Message{Client: cl.ID, PacketID: id, FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1}})
+	}
+	stored = append(stored, storage.Message{Client: cl.ID, PacketID: 30000, FixedHeader: packets.FixedHeader{Type: packets.Pubrec}})
+	s.loadInflight(stored)
+
+	var ids []uint16
+	for _, pk := range cl.State.Inflight.GetAll(false) {
+		if pk.FixedHeader.Type == packets.Publish {
+			ids = append(ids, pk.PacketID)
+		}
+	}
+	require.Equal(t, []uint16{65534, 65535, 1, 2, 3}, ids)
+	require.Equal(t, 6, cl.State.Inflight.Len())
+	next, err := cl.NextPacketID()
+	require.NoError(t, err)
+	require.Equal(t, uint32(4), next)
+}
+
+func TestClientCanReuseThePacketIDOfAnOutboundMessage(t *testing.T) {
+	for _, qos := range []byte{1, 2} {
+		t.Run(fmt.Sprintf("qos %d", qos), func(t *testing.T) {
+			s := newPeerServer(t)
+			h := &qosHook{stored: map[uint16]string{}}
+			require.NoError(t, s.AddHook(h, nil))
+			watcher := connectPeer(t, s, 5, "watcher", nil)
+			s.Topics.Subscribe("watcher", packets.Subscription{Filter: "up"})
+			p, cl := connectOneAtATime(t, s)
+			s.Topics.Subscribe("car", packets.Subscription{Filter: "down", Qos: 1})
+			publishQos1(s, "down")
+			id := p.read().PacketID
+
+			p.send(packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Subscribe, Qos: 1}, PacketID: id,
+				Filters: packets.Subscriptions{{Filter: "other", Qos: 1}}})
+			require.Equal(t, []byte{1}, p.read().ReasonCodes)
+			p.send(packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Unsubscribe, Qos: 1}, PacketID: id,
+				Filters: packets.Subscriptions{{Filter: "other"}}})
+			require.Equal(t, []byte{0}, p.read().ReasonCodes)
+
+			if qos == 1 {
+				p.send(packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1}, PacketID: id, TopicName: "up"})
+				require.Equal(t, packets.Puback, p.read().FixedHeader.Type)
+			} else {
+				require.Zero(t, p.publishQos2(id).ReasonCode)
+				require.Equal(t, packets.ErrPacketIdentifierInUse.Code, p.publishQos2(id).ReasonCode) // not published twice
+
+				p.Stop(nil) // the resumed session still knows both
+				waitErr(t, p.done)
+				p, cl = connectOneAtATime(t, s)
+				require.Equal(t, "down", p.read().TopicName)
+				require.Equal(t, packets.ErrPacketIdentifierInUse.Code, p.publishQos2(id).ReasonCode)
+				ack := p.pubrel(id)
+				require.Equal(t, packets.Pubcomp, ack.FixedHeader.Type)
+				require.Zero(t, ack.ReasonCode)
+				require.Equal(t, packets.ErrPacketIdentifierNotFound.Code, p.pubrel(id).ReasonCode)
+			}
+			require.Equal(t, "up", watcher.read().TopicName)
+			watcher.ping()
+
+			pk, ok := cl.State.Inflight.Get(id)
+			require.True(t, ok)
+			require.Equal(t, "down", pk.TopicName)
+			require.Equal(t, "down", h.topic(id))
+			p.puback(id)
+			p.ping()
+			require.Zero(t, cl.State.Inflight.Len())
+			require.Empty(t, h.topic(id))
+			require.Equal(t, int32(1), atomic.LoadInt32(&cl.State.Inflight.sendQuota))
+		})
+	}
+}
+
+func TestInflightKeepsBothMessagesWithOnePacketID(t *testing.T) {
+	i := NewInflights()
+	require.True(t, i.Set(packets.Packet{PacketID: 7, FixedHeader: packets.FixedHeader{Type: packets.Pubrec}}))
+	require.False(t, i.Set(packets.Packet{PacketID: 7, FixedHeader: packets.FixedHeader{Type: packets.Publish}}))
+	require.True(t, i.awaitsPubrel(7))
+	require.False(t, i.deleteInbound(7)) // only the publish has an entry
+	require.False(t, i.awaitsPubrel(7))
+	require.True(t, i.deleteOutbound(7))
 }
 
 // connectHook holds connections in OnConnect until enough of them have arrived.

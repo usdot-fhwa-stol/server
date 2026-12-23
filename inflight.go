@@ -5,6 +5,8 @@
 package mqtt
 
 import (
+	"maps"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -13,9 +15,17 @@ import (
 )
 
 // Inflight is a map of InflightMessage keyed on packet id.
+//
+// The client and the server number their messages independently, so both can use the
+// same packet id at once. The message to the client then keeps the entry, and only
+// the id of the client's QoS 2 publish is remembered in received.
 type Inflight struct {
 	sync.RWMutex
 	internal            map[uint16]packets.Packet // internal contains the inflight packets
+	order               map[uint16]uint64         // the position of each inflight packet in the order they were added
+	added               uint64                    // the last position in order
+	waiting             []uint16                  // ids of the publishes waiting for send quota, oldest first; their expiry is negative
+	received            map[uint16]struct{}       // ids of inbound QoS 2 publishes which share their id with an outbound message
 	receiveQuota        int32                     // remaining inbound qos quota for flow control
 	sendQuota           int32                     // remaining outbound qos quota for flow control
 	maximumReceiveQuota int32                     // maximum allowed receive quota
@@ -26,17 +36,71 @@ type Inflight struct {
 func NewInflights() *Inflight {
 	return &Inflight{
 		internal: map[uint16]packets.Packet{},
+		order:    map[uint16]uint64{},
+		received: map[uint16]struct{}{},
 	}
 }
 
-// Set adds or updates an inflight packet by packet id.
+// isOutbound reports whether an inflight packet belongs to a message to the client.
+func isOutbound(pk packets.Packet) bool {
+	return pk.FixedHeader.Type == packets.Publish || pk.FixedHeader.Type == packets.Pubrel
+}
+
+// isInbound reports whether an inflight packet acknowledges a publish from the client.
+func isInbound(pk packets.Packet) bool {
+	return pk.FixedHeader.Type == packets.Puback || pk.FixedHeader.Type == packets.Pubrec || pk.FixedHeader.Type == packets.Pubcomp
+}
+
+// Set adds or updates an inflight packet by packet id. It returns true if the packet
+// is a new entry. An acknowledgement never replaces a message to the client.
 func (i *Inflight) Set(m packets.Packet) bool {
 	i.Lock()
 	defer i.Unlock()
+	return i.set(m)
+}
 
-	_, ok := i.internal[m.PacketID]
+// set is Set for callers which hold the lock.
+func (i *Inflight) set(m packets.Packet) bool {
+	have, ok := i.internal[m.PacketID]
+	if isInbound(m) {
+		if _, shared := i.received[m.PacketID]; shared || isOutbound(have) {
+			if m.FixedHeader.Type == packets.Pubrec {
+				i.received[m.PacketID] = struct{}{}
+			}
+			return false
+		}
+	} else if isOutbound(m) && have.FixedHeader.Type == packets.Pubrec {
+		i.received[m.PacketID] = struct{}{} // the client took the id after NextPacketID found it free
+	}
+
+	if !ok || have.FixedHeader.Type != m.FixedHeader.Type { // PUBRELs follow the order of their PUBRECs [MQTT-4.6.0-4]
+		i.added++
+		i.order[m.PacketID] = i.added
+	}
+	if have.Expiry < 0 && m.Expiry >= 0 {
+		i.stopWaiting(m.PacketID)
+	} else if have.Expiry >= 0 && m.Expiry < 0 {
+		i.waiting = append(i.waiting, m.PacketID)
+	}
 	i.internal[m.PacketID] = m
 	return !ok
+}
+
+// reserve adds a publish before it is ready to be sent. Until then it holds no send
+// quota, and nothing else sends it.
+func (i *Inflight) reserve(m packets.Packet) bool {
+	i.Lock()
+	defer i.Unlock()
+	m.Expiry = -1
+	isNew := i.set(m)
+	i.stopWaiting(m.PacketID)
+	return isNew
+}
+
+func (i *Inflight) stopWaiting(id uint16) {
+	if n := slices.Index(i.waiting, id); n >= 0 {
+		i.waiting = slices.Delete(i.waiting, n, n+1)
+	}
 }
 
 // Get returns an inflight packet by packet id.
@@ -64,13 +128,15 @@ func (i *Inflight) Clone() *Inflight {
 	c := NewInflights()
 	i.RLock()
 	defer i.RUnlock()
-	for k, v := range i.internal {
-		c.internal[k] = v
-	}
+	c.internal = maps.Clone(i.internal)
+	c.order = maps.Clone(i.order)
+	c.added = i.added
+	c.waiting = slices.Clone(i.waiting)
+	c.received = maps.Clone(i.received)
 	return c
 }
 
-// GetAll returns all the inflight messages.
+// GetAll returns all the inflight messages in the order they were added.
 func (i *Inflight) GetAll(immediate bool) []packets.Packet {
 	i.RLock()
 	defer i.RUnlock()
@@ -82,8 +148,8 @@ func (i *Inflight) GetAll(immediate bool) []packets.Packet {
 		}
 	}
 
-	sort.Slice(m, func(i, j int) bool {
-		return uint16(m[i].Created) < uint16(m[j].Created)
+	sort.Slice(m, func(a, b int) bool {
+		return i.order[m[a].PacketID] < i.order[m[b].PacketID]
 	})
 
 	return m
@@ -96,9 +162,8 @@ func (i *Inflight) NextImmediate() (packets.Packet, bool) {
 	i.RLock()
 	defer i.RUnlock()
 
-	m := i.GetAll(true)
-	if len(m) > 0 {
-		return m[0], true
+	if len(i.waiting) > 0 {
+		return i.internal[i.waiting[0]], true
 	}
 
 	return packets.Packet{}, false
@@ -108,11 +173,68 @@ func (i *Inflight) NextImmediate() (packets.Packet, bool) {
 func (i *Inflight) Delete(id uint16) bool {
 	i.Lock()
 	defer i.Unlock()
+	return i.delete(id)
+}
 
-	_, ok := i.internal[id]
+// delete is Delete for callers which hold the lock.
+func (i *Inflight) delete(id uint16) bool {
+	pk, ok := i.internal[id]
+	if pk.Expiry < 0 {
+		i.stopWaiting(id)
+	}
 	delete(i.internal, id)
+	delete(i.order, id)
 
 	return ok
+}
+
+// deleteOutbound removes a message to the client and restores the send quota, unless
+// the message was still waiting for it. It returns false if there is no such message.
+func (i *Inflight) deleteOutbound(id uint16) bool {
+	i.Lock()
+	defer i.Unlock()
+
+	pk, ok := i.internal[id]
+	if !ok || isInbound(pk) {
+		return false
+	}
+	i.delete(id)
+	if pk.Expiry >= 0 {
+		i.IncreaseSendQuota()
+	}
+	return true
+}
+
+// deleteInbound forgets a publish from the client. It returns true if the publish had
+// its own entry, and false if there is none or it shared its id with an outbound message.
+func (i *Inflight) deleteInbound(id uint16) bool {
+	i.Lock()
+	defer i.Unlock()
+
+	if _, ok := i.received[id]; ok {
+		delete(i.received, id)
+		return false
+	}
+	return !isOutbound(i.internal[id]) && i.delete(id)
+}
+
+// hasInbound reports whether there is an unfinished publish from the client with this id.
+func (i *Inflight) hasInbound(id uint16) bool {
+	i.RLock()
+	defer i.RUnlock()
+
+	_, shared := i.received[id]
+	pk, ok := i.internal[id]
+	return shared || (ok && !isOutbound(pk))
+}
+
+// awaitsPubrel reports whether the client's packet id is in use by a QoS 2 publish.
+func (i *Inflight) awaitsPubrel(id uint16) bool {
+	i.RLock()
+	defer i.RUnlock()
+
+	_, shared := i.received[id]
+	return shared || i.internal[id].FixedHeader.Type == packets.Pubrec
 }
 
 // TakeRecieveQuota reduces the receive quota by 1.
@@ -149,6 +271,11 @@ func (i *Inflight) IncreaseSendQuota() {
 	}
 }
 
+// hasSendQuota reports whether takeSendQuota would succeed.
+func (i *Inflight) hasSendQuota() bool {
+	return atomic.LoadInt32(&i.sendQuota) > 0 || atomic.LoadInt32(&i.maximumSendQuota) == 0
+}
+
 // takeSendQuota takes one send quota. It returns false if the client set a
 // Receive Maximum and all of it is in use.
 func (i *Inflight) takeSendQuota() bool {
@@ -163,20 +290,26 @@ func (i *Inflight) takeSendQuota() bool {
 	}
 }
 
-// holdsSendQuota reports whether an inflight packet is an outbound message that
-// has taken send quota. A publish still waiting for quota has a negative expiry.
-func holdsSendQuota(pk packets.Packet) bool {
-	return (pk.FixedHeader.Type == packets.Publish && pk.Expiry >= 0) || pk.FixedHeader.Type == packets.Pubrel
-}
-
-// reserveSendQuota takes send quota for the inherited messages that will be
-// resent, and marks the publishes that exceed it as waiting.
+// reserveSendQuota counts inherited messages against the send quota of the new
+// connection. Every inherited publish waits for quota, so that they are resent in
+// their original order and before newer ones.
 func (i *Inflight) reserveSendQuota() {
-	for _, pk := range i.GetAll(false) {
-		if holdsSendQuota(pk) && !i.takeSendQuota() && pk.FixedHeader.Type == packets.Publish {
-			pk.Expiry = -1
-			pk.FixedHeader.Dup = true // it may have been sent before [MQTT-3.3.1-1]
-			i.Set(pk)
+	pks := i.GetAll(false)
+	i.Lock()
+	defer i.Unlock()
+
+	i.waiting = nil
+	for _, pk := range pks {
+		switch pk.FixedHeader.Type {
+		case packets.Pubrel:
+			i.takeSendQuota()
+		case packets.Publish:
+			if pk.Expiry >= 0 {
+				pk.Expiry = -1
+				pk.FixedHeader.Dup = true // it may have been sent before [MQTT-3.3.1-1]
+				i.internal[pk.PacketID] = pk
+			}
+			i.waiting = append(i.waiting, pk.PacketID)
 		}
 	}
 }
