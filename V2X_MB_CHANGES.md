@@ -203,3 +203,8 @@ therefore get `OnQosPublish` or `OnQosComplete` more than once for the same mess
 
 Once a session has ended, late publishers can't add messages to it any more. An
 acknowledgement that arrives while its message expires no longer creates a new entry.
+`Client.ClearInflights` ends the session in this sense. Don't call it for a client that
+stays connected, because later QoS 1 and 2 publishes to that client are refused.
+
+The Bolt and Redis hooks don't store packet IDs, as in upstream, so inflight messages
+are restored correctly only from Pebble and Badger.
