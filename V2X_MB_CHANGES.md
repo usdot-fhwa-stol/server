@@ -120,7 +120,8 @@ connection is blocked doesn't block the publisher.
 A new connection has 10 seconds to send CONNECT, including the TLS handshake. Once
 the client is accepted, the keepalive deadline applies instead, or none if the
 keepalive is 0. Writing a refusal can also take at most 10 seconds. `Close` also ends
-connections that have not finished connecting and refuses new ones.
+connections that have not finished connecting and refuses new ones. It no longer hangs
+if a client disconnects at the same moment. Upstream could deadlock on its client list.
 
 ### 10. Topic aliases
 

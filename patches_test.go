@@ -536,6 +536,21 @@ func TestStalledSubscriberDoesNotBlockPublishers(t *testing.T) {
 	})
 }
 
+func TestGetByListenerWhileClientsLeave(t *testing.T) {
+	clients := NewClients()
+	done := make(chan error, 2)
+	repeat := func(fn func()) {
+		for i := 0; i < 200_000; i++ {
+			fn()
+		}
+		done <- nil
+	}
+	go repeat(func() { clients.GetByListener("tcp") })
+	go repeat(func() { clients.Delete("car") })
+	require.NoError(t, waitErr(t, done))
+	require.NoError(t, waitErr(t, done))
+}
+
 func TestCloseWithStalledClients(t *testing.T) {
 	s := newServer()
 	require.NoError(t, s.AddListener(listeners.NewMockListener("test", "")))
