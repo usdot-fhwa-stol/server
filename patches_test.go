@@ -1183,6 +1183,42 @@ func TestAcknowledgementWhileNextPublishIsStored(t *testing.T) {
 	require.Equal(t, "second", p.read().TopicName)
 }
 
+// A client can guess the next packet ID and acknowledge a publish before it is sent.
+func TestPubrecBeforePublishIsSent(t *testing.T) {
+	s := newPeerServer(t)
+	h := &qosHook{stored: map[uint16]string{}}
+	require.NoError(t, s.AddHook(h, nil))
+	p, cl := connectOneAtATime(t, s)
+	s.Topics.Subscribe("car", packets.Subscription{Filter: "#", Qos: 2})
+	publishQos1(s, "first")
+	first := p.read()
+	h.publishing = func(pk packets.Packet) {
+		p.send(packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Pubrec}, PacketID: pk.PacketID})
+		require.Equal(t, packets.Pubrel, p.read().FixedHeader.Type)
+	}
+	s.publishToSubscribers(packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 2}, TopicName: "second"})
+	h.publishing = nil
+	_, waiting := cl.State.Inflight.NextImmediate()
+	require.False(t, waiting)
+
+	p.send(packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Pubcomp}, PacketID: first.PacketID + 1})
+	p.puback(first.PacketID)
+	p.ping()
+	publishQos1(s, "third")
+	require.Equal(t, "third", p.read().TopicName)
+}
+
+func TestReceivedMessagesKeepReceiveQuota(t *testing.T) {
+	s := newPeerServer(t)
+	s.Options.Capabilities.ReceiveMaximum = 1
+	p := connectPeer(t, s, 5, "car", nil)
+	s.Topics.Subscribe("car", packets.Subscription{Filter: "down", Qos: 2})
+	s.publishToSubscribers(packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 2}, TopicName: "down"})
+	p.send(packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Pubrec}, PacketID: p.read().PacketID})
+	require.Equal(t, packets.Pubrel, p.read().FixedHeader.Type)
+	require.Zero(t, p.publishQos2(1).ReasonCode) // before the PUBCOMP
+}
+
 func TestPubrelKeepsOutboundMessage(t *testing.T) {
 	for _, reason := range []byte{0, packets.ErrPacketIdentifierNotFound.Code} {
 		s := newPeerServer(t)
@@ -1329,14 +1365,18 @@ func TestClientCanReuseThePacketIDOfAnOutboundMessage(t *testing.T) {
 				require.Equal(t, packets.Puback, p.read().FixedHeader.Type)
 			} else {
 				require.Zero(t, p.publishQos2(id).ReasonCode)
-				require.Equal(t, packets.ErrPacketIdentifierInUse.Code, p.publishQos2(id).ReasonCode) // not published twice
+				require.Zero(t, p.publishQos2(id).ReasonCode) // acknowledged, but not published twice
+				p.send(packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1}, PacketID: id, TopicName: "up"})
+				ack := p.read()
+				require.Equal(t, packets.Puback, ack.FixedHeader.Type)
+				require.Equal(t, packets.ErrPacketIdentifierInUse.Code, ack.ReasonCode)
 
 				p.Stop(nil) // the resumed session still knows both
 				waitErr(t, p.done)
 				p, cl = connectOneAtATime(t, s)
 				require.Equal(t, "down", p.read().TopicName)
-				require.Equal(t, packets.ErrPacketIdentifierInUse.Code, p.publishQos2(id).ReasonCode)
-				ack := p.pubrel(id)
+				require.Zero(t, p.publishQos2(id).ReasonCode)
+				ack = p.pubrel(id)
 				require.Equal(t, packets.Pubcomp, ack.FixedHeader.Type)
 				require.Zero(t, ack.ReasonCode)
 				require.Equal(t, packets.ErrPacketIdentifierNotFound.Code, p.pubrel(id).ReasonCode)

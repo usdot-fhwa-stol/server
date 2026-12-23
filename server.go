@@ -1041,9 +1041,12 @@ func (s *Server) processPublish(cl *Client, pk packets.Packet) error {
 	}
 
 	if !cl.Net.Inline {
-		if cl.State.Inflight.awaitsPubrel(pk.PacketID) { // [MQTT-4.3.3-10]
-			ack := s.buildAck(pk.PacketID, packets.Pubrec, 0, pk.Properties, packets.ErrPacketIdentifierInUse)
-			return cl.WritePacket(ack)
+		if cl.State.Inflight.awaitsPubrel(pk.PacketID) {
+			ackType, code := packets.Pubrec, packets.CodeSuccess // a repeated publish [MQTT-4.3.3-10]
+			if pk.FixedHeader.Qos == 1 {
+				ackType, code = packets.Puback, packets.ErrPacketIdentifierInUse
+			}
+			return cl.WritePacket(s.buildAck(pk.PacketID, ackType, 0, pk.Properties, code))
 		}
 		if ok := cl.State.Inflight.deleteInbound(pk.PacketID); ok { // [MQTT-4.3.2-5]
 			atomic.AddInt64(&s.Info.Inflight, -1)
@@ -1245,9 +1248,9 @@ func (s *Server) publishToClient(cl *Client, sub packets.Subscription, pk packet
 		// and no newer publish gets ahead of it.
 		inflight := cl.State.Inflight
 		inflight.Lock()
-		if _, ok := inflight.internal[out.PacketID]; !ok {
+		if have, ok := inflight.internal[out.PacketID]; !ok || have.Expiry >= 0 {
 			inflight.Unlock()
-			return out, packets.CodeDisconnect // the session ended or was taken over
+			return out, packets.CodeDisconnect // the session ended or was taken over, or the client guessed the packet id
 		}
 		waiting := len(inflight.waiting) > 0 || !inflight.takeSendQuota()
 		if waiting {
@@ -1357,7 +1360,6 @@ func (s *Server) processPubrec(cl *Client, pk packets.Packet) error {
 	}
 
 	ack := s.buildAck(pk.PacketID, packets.Pubrel, 1, pk.Properties, packets.CodeSuccess) // [MQTT-4.3.3-4] ![MQTT-4.3.3-6]
-	cl.State.Inflight.DecreaseReceiveQuota()                                              // -1 RECV QUOTA
 	cl.State.Inflight.Set(ack)                                                            // [MQTT-4.3.3-5]
 	return cl.WritePacket(ack)
 }
@@ -1395,9 +1397,8 @@ func (s *Server) processPubrel(cl *Client, pk packets.Packet) error {
 
 // processPubcomp processes a Pubcomp packet, denoting completion of a QOS 2 packet sent from the server.
 func (s *Server) processPubcomp(cl *Client, pk packets.Packet) error {
-	// regardless of whether the pubcomp is a success or failure, we end the qos flow, delete inflight, and restore the quotas.
+	// regardless of whether the pubcomp is a success or failure, we end the qos flow, delete inflight, and restore the send quota.
 	if ok := cl.State.Inflight.deleteOutbound(pk.PacketID); ok { // +1 SENT QUOTA
-		cl.State.Inflight.IncreaseReceiveQuota() // +1 RECV QUOTA
 		atomic.AddInt64(&s.Info.Inflight, -1)
 		s.hooks.OnQosComplete(cl, pk)
 	}

@@ -135,7 +135,8 @@ A publish held back by the client's Receive Maximum stays inflight after it is s
 until the client acknowledges it. Upstream forgot it at once and never restored the
 quota, so delivery stopped. Quota is restored only for messages to the client that
 took it, also when the client refuses one in PUBREC or it expires. A PUBREL or an
-unknown PUBCOMP restores none.
+unknown PUBCOMP restores none. Messages to the client no longer use the quota for
+messages from the client.
 
 Waiting publishes are sent in the order they were queued, and a new publish waits
 behind them. The server takes the quota and queues or holds back a publish in one
@@ -155,6 +156,9 @@ at the same time. Upstream mixed them up: a publish or PUBREL from the client co
 delete an unacknowledged message to the client, and SUBSCRIBE and UNSUBSCRIBE were
 refused with 0x91. They are now refused only if the client itself uses the ID for a
 QoS 2 publish.
+
+A repeated QoS 2 publish gets a normal PUBREC and is not delivered again. Upstream
+answered 0x91, which ends the exchange at the client, so its PUBREL never came.
 
 If a QoS 2 publish from the client shares its ID with a message to the client, the
 store keeps only the message to the client. If the server restarts before the PUBREL
