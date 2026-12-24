@@ -11,9 +11,9 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/mochi-mqtt/server/v2/hooks/storage"
-	"github.com/mochi-mqtt/server/v2/packets"
-	"github.com/mochi-mqtt/server/v2/system"
+	"github.com/usdot-fhwa-stol/server/v2/hooks/storage"
+	"github.com/usdot-fhwa-stol/server/v2/packets"
+	"github.com/usdot-fhwa-stol/server/v2/system"
 )
 
 const (
@@ -55,6 +55,7 @@ const (
 	StoredInflightMessages
 	StoredRetainedMessages
 	StoredSysInfo
+	OnSelectRetained
 )
 
 var (
@@ -101,6 +102,7 @@ type Hook interface {
 	OnPublishDropped(cl *Client, pk packets.Packet)
 	OnRetainMessage(cl *Client, pk packets.Packet, r int64)
 	OnRetainPublished(cl *Client, pk packets.Packet)
+	OnSelectRetained(cl *Client, sub packets.Subscription, pks []packets.Packet) []packets.Packet
 	OnQosPublish(cl *Client, pk packets.Packet, sent int64, resends int)
 	OnQosComplete(cl *Client, pk packets.Packet)
 	OnQosDropped(cl *Client, pk packets.Packet)
@@ -225,6 +227,7 @@ func (h *Hooks) OnStopped() {
 }
 
 // OnConnect is called when a new client connects, and may return a packets.Code as an error to halt the connection.
+// The client gets a CONNACK with that code, or with the closest MQTT 3 return code.
 func (h *Hooks) OnConnect(cl *Client, pk packets.Packet) error {
 	for _, hook := range h.GetAll() {
 		if hook.Provides(OnConnect) {
@@ -256,7 +259,7 @@ func (h *Hooks) OnSessionEstablished(cl *Client, pk packets.Packet) {
 	}
 }
 
-// OnDisconnect is called when a client is disconnected for any reason.
+// OnDisconnect is called once for each connection that reached OnSessionEstablish, when it ends for any reason.
 func (h *Hooks) OnDisconnect(cl *Client, err error, expire bool) {
 	for _, hook := range h.GetAll() {
 		if hook.Provides(OnDisconnect) {
@@ -355,8 +358,8 @@ func (h *Hooks) OnSubscribed(cl *Client, pk packets.Packet, reasonCodes []byte) 
 	}
 }
 
-// OnSelectSubscribers is called when subscribers have been collected for a topic, but before
-// shared subscription subscribers have been selected. This hook can be used to programmatically
+// OnSelectSubscribers is called for every publish when subscribers have been collected for a
+// topic, but before shared subscription subscribers have been selected. This hook can be used to programmatically
 // remove or add clients to a publish to subscribers process, or to select the subscriber for a shared
 // group in a custom manner (such as based on client id, ip, etc).
 func (h *Hooks) OnSelectSubscribers(subs *Subscribers, pk packets.Packet) *Subscribers {
@@ -447,6 +450,19 @@ func (h *Hooks) OnRetainMessage(cl *Client, pk packets.Packet, r int64) {
 			hook.OnRetainMessage(cl, pk, r)
 		}
 	}
+}
+
+// OnSelectRetained is called when retained messages have been collected for a new
+// subscription, before they are sent to the client. This hook can be used to add
+// retained messages that the subscription filter does not match literally, or to
+// remove messages the client should not receive again.
+func (h *Hooks) OnSelectRetained(cl *Client, sub packets.Subscription, pks []packets.Packet) []packets.Packet {
+	for _, hook := range h.GetAll() {
+		if hook.Provides(OnSelectRetained) {
+			pks = hook.OnSelectRetained(cl, sub, pks)
+		}
+	}
+	return pks
 }
 
 // OnRetainPublished is called when a retained message is published.
@@ -810,6 +826,11 @@ func (h *HookBase) OnRetainMessage(cl *Client, pk packets.Packet, r int64) {}
 
 // OnRetainPublished is called when a retained message is published.
 func (h *HookBase) OnRetainPublished(cl *Client, pk packets.Packet) {}
+
+// OnSelectRetained is called when selecting retained messages for a new subscription.
+func (h *HookBase) OnSelectRetained(cl *Client, sub packets.Subscription, pks []packets.Packet) []packets.Packet {
+	return pks
+}
 
 // OnQosPublish is called when a publish packet with Qos > 1 is issued to a subscriber.
 func (h *HookBase) OnQosPublish(cl *Client, pk packets.Packet, sent int64, resends int) {}

@@ -12,11 +12,11 @@ import (
 	"time"
 
 	pebbledb "github.com/cockroachdb/pebble"
-	mqtt "github.com/mochi-mqtt/server/v2"
-	"github.com/mochi-mqtt/server/v2/hooks/storage"
-	"github.com/mochi-mqtt/server/v2/packets"
-	"github.com/mochi-mqtt/server/v2/system"
 	"github.com/stretchr/testify/require"
+	mqtt "github.com/usdot-fhwa-stol/server/v2"
+	"github.com/usdot-fhwa-stol/server/v2/hooks/storage"
+	"github.com/usdot-fhwa-stol/server/v2/packets"
+	"github.com/usdot-fhwa-stol/server/v2/system"
 )
 
 var (
@@ -283,6 +283,41 @@ func TestOnDisconnectSessionTakenOver(t *testing.T) {
 	testClient.Stop(packets.ErrSessionTakenOver)
 	h.OnDisconnect(testClient, nil, true)
 	teardown(t, h.config.Path, h)
+}
+
+func TestPersistDisconnectedSession(t *testing.T) {
+	h := new(Hook)
+	h.SetOpts(logger, nil)
+	require.NoError(t, h.Init(&Options{Path: t.TempDir()}))
+	defer h.Stop()
+	s := mqtt.New(nil)
+	defer s.Close()
+	cl := s.NewClient(nil, "test", "car", false)
+	cl.Properties.ProtocolVersion = 5
+	cl.Properties.Props = packets.Properties{SessionExpiryInterval: 30, SessionExpiryIntervalFlag: true}
+	cl.Stop(nil)
+	h.OnDisconnect(cl, nil, false)
+	clients, err := h.StoredClients()
+	require.NoError(t, err)
+	require.Len(t, clients, 1)
+	require.Equal(t, cl.StopTime(), clients[0].Disconnected)
+	require.True(t, clients[0].Properties.SessionExpiryIntervalFlag)
+	require.Equal(t, uint32(30), clients[0].Properties.SessionExpiryInterval)
+}
+
+func TestOnlyGrantedSubscriptionsPersist(t *testing.T) {
+	h := new(Hook)
+	h.SetOpts(logger, nil)
+	require.NoError(t, h.Init(&Options{Path: t.TempDir()}))
+	defer h.Stop()
+	pk := packets.Packet{Filters: packets.Subscriptions{{Filter: "allowed"}, {Filter: "denied"}}}
+	h.OnSubscribed(client, pk, []byte{1, packets.ErrNotAuthorized.Code})
+	h.OnSubscribed(client, pk, []byte{128, 128})
+	subs, err := h.StoredSubscriptions()
+	require.NoError(t, err)
+	require.Len(t, subs, 1)
+	require.Equal(t, "allowed", subs[0].Filter)
+	require.Equal(t, byte(1), subs[0].Qos)
 }
 
 func TestOnSubscribedThenOnUnsubscribed(t *testing.T) {
@@ -809,4 +844,27 @@ func TestGetSetDelKvErr(t *testing.T) {
 
 	err = h.delKv("testKey")
 	require.Error(t, err)
+}
+
+func TestOrphanedSessionStateIsDeletedAtRestore(t *testing.T) {
+	path := t.TempDir()
+	h := new(Hook)
+	h.SetOpts(logger, nil)
+	require.NoError(t, h.Init(&Options{Path: path}))
+	cl := &mqtt.Client{ID: "car"} // a clean session whose client record is gone after a crash
+	h.OnSubscribed(cl, packets.Packet{Filters: packets.Subscriptions{{Filter: "old/topic"}}}, []byte{0})
+	h.OnQosPublish(cl, packets.Packet{PacketID: 1, TopicName: "old/topic"}, 0, 0)
+	require.NoError(t, h.Stop())
+
+	s := mqtt.New(&mqtt.Options{Logger: logger})
+	h = new(Hook)
+	require.NoError(t, s.AddHook(h, &Options{Path: path}))
+	defer s.Close()
+	require.NoError(t, s.Serve())
+	subs, err := h.StoredSubscriptions()
+	require.NoError(t, err)
+	require.Empty(t, subs)
+	inflight, err := h.StoredInflightMessages()
+	require.NoError(t, err)
+	require.Empty(t, inflight)
 }

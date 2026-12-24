@@ -12,13 +12,14 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/rs/xid"
 
-	"github.com/mochi-mqtt/server/v2/packets"
+	"github.com/usdot-fhwa-stol/server/v2/packets"
 )
 
 const (
@@ -92,7 +93,7 @@ func (cl *Clients) Delete(id string) {
 func (cl *Clients) GetByListener(id string) []*Client {
 	cl.RLock()
 	defer cl.RUnlock()
-	clients := make([]*Client, 0, cl.Len())
+	clients := make([]*Client, 0, len(cl.internal)) // not Len: a second read lock deadlocks if a writer waits
 	for _, client := range cl.internal {
 		if client.Net.Listener == id && !client.Closed() {
 			clients = append(clients, client)
@@ -152,6 +153,8 @@ type ClientState struct {
 	endOnce         sync.Once            // only end once
 	isTakenOver     atomic.Bool          // used to identify orphaned clients
 	packetID        uint32               // the current highest packetID
+	packetIDLock    sync.Mutex           // guards packetID separately, so publishers never wait for a blocked write
+	attached        bool                 // between OnSessionEstablish and OnDisconnect, guarded by the session lock
 	open            context.Context      // indicate that the client is open for packet exchange
 	cancelOpen      context.CancelFunc   // cancel function for open context
 	outboundQty     int32                // number of messages currently in the outbound queue
@@ -200,9 +203,21 @@ func (cl *Client) WriteLoop() {
 				cl.ops.log.Debug("failed publishing packet", "error", err, "client", cl.ID, "packet", pk)
 			}
 			atomic.AddInt32(&cl.State.outboundQty, -1)
+			cl.sendDelayed() // the queue may have had no space when send quota became available
 		case <-cl.State.open.Done():
 			return
 		}
+	}
+}
+
+// enqueue hands a packet to the write loop. It returns false if the queue is full.
+func (cl *Client) enqueue(pk *packets.Packet) bool {
+	select {
+	case cl.State.outbound <- pk:
+		atomic.AddInt32(&cl.State.outboundQty, 1)
+		return true
+	default:
+		return false
 	}
 }
 
@@ -274,8 +289,8 @@ func (cl *Client) refreshDeadline(keepalive uint16) {
 // If no unused packet ids are available, an error is returned and the client
 // should be disconnected.
 func (cl *Client) NextPacketID() (i uint32, err error) {
-	cl.Lock()
-	defer cl.Unlock()
+	cl.State.packetIDLock.Lock()
+	defer cl.State.packetIDLock.Unlock()
 
 	i = atomic.LoadUint32(&cl.State.packetID)
 	started := i
@@ -300,39 +315,237 @@ func (cl *Client) NextPacketID() (i uint32, err error) {
 	}
 }
 
-// ResendInflightMessages attempts to resend any pending inflight messages to connected clients.
-func (cl *Client) ResendInflightMessages(force bool) error {
-	if cl.State.Inflight.Len() == 0 {
-		return nil
+// currentInflight finds the inflight message with this id, on this connection or on one
+// that replaced it, also if that is a new session. The version changes whenever another
+// message or acknowledgement takes the id, and is 0 if there is none.
+func (cl *Client) currentInflight(id uint16) (owner *Client, pk packets.Packet, version uint64) {
+	for {
+		inflight := cl.State.Inflight
+		inflight.RLock()
+		pk, ok := inflight.internal[id]
+		version, next, ended := inflight.order[id], inflight.next, inflight.ended
+		inflight.RUnlock()
+		if ended && cl.ops.clients != nil {
+			if current, exists := cl.ops.clients.Get(cl.ID); exists && current != cl {
+				next = current // it uses the same keys in the store
+			}
+		}
+		if ok || next == nil {
+			return cl, pk, version
+		}
+		cl = next
+	}
+}
+
+// storeInflight calls OnQosPublish for the inflight message with the id of pk, unless
+// it is already completed.
+func (cl *Client) storeInflight(pk packets.Packet) {
+	owner, current, version := cl.currentInflight(pk.PacketID)
+	if version == 0 {
+		return
+	}
+	cl.ops.hooks.OnQosPublish(owner, current, current.Created, 0)
+	cl.settleStore(pk, version)
+}
+
+// completeInflight calls OnQosComplete for a message that was removed from Inflight.
+func (cl *Client) completeInflight(pk packets.Packet) {
+	cl.ops.hooks.OnQosComplete(cl, pk)
+	cl.settleStore(pk, 0)
+}
+
+// dropInflight calls OnQosDropped for a message that was removed from Inflight.
+func (cl *Client) dropInflight(pk packets.Packet) {
+	cl.ops.hooks.OnQosDropped(cl, pk)
+	cl.settleStore(pk, 0)
+}
+
+// settleStore corrects the store if the message with the id of pk changed while a hook
+// stored the given version. The hooks run without a lock, so a slow store never blocks
+// other messages, but they can finish in any order. Whoever writes last also checks
+// last, so the store ends up with the current message.
+func (cl *Client) settleStore(pk packets.Packet, stored uint64) {
+	for {
+		owner, current, version := cl.currentInflight(pk.PacketID)
+		if version == stored {
+			return
+		}
+		if version == 0 {
+			cl.ops.hooks.OnQosComplete(cl, pk)
+		} else {
+			cl.ops.hooks.OnQosPublish(owner, current, current.Created, 0)
+		}
+		stored = version
+	}
+}
+
+// inflightExpired reports whether an inflight message has expired. Publishes which wait
+// or come from the store have no Expiry, only the interval from the publisher.
+func inflightExpired(pk packets.Packet, now, maximumExpiry int64) bool {
+	if pk.FixedHeader.Type == packets.Publish && pk.Expiry <= 0 {
+		interval := minimum(maximumExpiry, int64(pk.Properties.MessageExpiryInterval))
+		return interval > 0 && pk.Created+interval < now
+	}
+	return pk.ProtocolVersion == 5 && pk.Expiry > 0 && pk.Expiry < now // [MQTT-3.3.2-5]
+}
+
+// canReplay drops queued publishes which expired or whose read permission was revoked.
+// Acknowledgement packets must still complete their QoS handshakes.
+func (cl *Client) canReplay(pk packets.Packet) bool {
+	if pk.FixedHeader.Type != packets.Publish {
+		return true
+	}
+	expired := inflightExpired(pk, time.Now().Unix(), cl.ops.options.Capabilities.MaximumMessageExpiryInterval)
+	if !expired && cl.ops.hooks.OnACLCheck(cl, pk.TopicName, false) {
+		return true
+	}
+	if cl.State.Inflight.deleteOutbound(pk.PacketID) {
+		cl.dropInflight(pk)
+		atomic.AddInt64(&cl.ops.info.Inflight, -1)
+	}
+	return false
+}
+
+// sendDelayed hands the publishes waiting for send quota to the write loop, oldest
+// first, until the quota runs out or the queue is half full. It never blocks.
+func (cl *Client) sendDelayed() {
+	for !cl.Closed() {
+		next, ok := cl.State.Inflight.NextImmediate()
+		if !ok || !cl.State.Inflight.hasSendQuota() {
+			return
+		}
+		if cl.canReplay(next) && !cl.startDelayed(next) {
+			return
+		}
+	}
+}
+
+// startDelayed takes send quota for the oldest waiting publish and hands it to the
+// write loop. The publish stays inflight until the client acknowledges it, so its
+// real expiry replaces the marker. It returns false if there is no quota or no space
+// in the queue. The lock keeps newer publishes from getting into the queue first.
+func (cl *Client) startDelayed(pk packets.Packet) bool {
+	inflight := cl.State.Inflight
+	inflight.Lock()
+	defer inflight.Unlock()
+
+	if len(inflight.waiting) == 0 || inflight.waiting[0] != pk.PacketID {
+		return true // another goroutine was faster
+	}
+	// Leave half of the queue to new messages, which are dropped if it is full.
+	if inflight.resuming || len(cl.State.outbound) > cap(cl.State.outbound)/2 || !inflight.takeSendQuota() {
+		return false
+	}
+	pk.Expiry = 0
+	if ttl := minimum(cl.ops.options.Capabilities.MaximumMessageExpiryInterval,
+		int64(pk.Properties.MessageExpiryInterval)); ttl > 0 {
+		pk.Expiry = pk.Created + ttl
+	}
+	if !cl.enqueue(&pk) {
+		inflight.IncreaseSendQuota()
+		return false
+	}
+	inflight.set(pk)
+	return true
+}
+
+// restoreInflights adds stored messages in the order they were queued. The store keeps
+// no order, but packet ids are handed out in sequence, so the oldest message is the
+// one after the largest gap.
+func (cl *Client) restoreInflights(pks []packets.Packet) {
+	outbound := make([]packets.Packet, 0, len(pks))
+	for _, pk := range pks {
+		if isInbound(pk) {
+			cl.State.Inflight.Set(pk) // the client chose this id
+		} else {
+			outbound = append(outbound, pk)
+		}
+	}
+	if len(outbound) == 0 {
+		return
 	}
 
+	sort.Slice(outbound, func(a, b int) bool { return outbound[a].PacketID < outbound[b].PacketID })
+	previous := int(outbound[len(outbound)-1].PacketID) - int(cl.ops.options.Capabilities.maximumPacketID)
+	oldest, largest := 0, 0
+	for i, pk := range outbound {
+		if gap := int(pk.PacketID) - previous; gap > largest {
+			oldest, largest = i, gap
+		}
+		previous = int(pk.PacketID)
+	}
+	for _, pk := range append(outbound[oldest:], outbound[:oldest]...) {
+		cl.State.Inflight.Set(pk)
+		atomic.StoreUint32(&cl.State.packetID, uint32(pk.PacketID)) // continue the sequence
+	}
+}
+
+// moveInflights hands all inflight messages to the connection that resumes the session.
+// It is one step: a publisher that still uses the old connection either adds its message
+// before it, and the message moves too, or gets next from reserve. The messages stay in
+// the store. New publishes wait until ResendInflightMessages is done.
+func (cl *Client) moveInflights(next *Client) {
+	from, to := cl.State.Inflight, next.State.Inflight
+	from.Lock()
+	defer from.Unlock()
+
+	to.Lock()
+	to.internal, from.internal = from.internal, map[uint16]packets.Packet{}
+	to.order, from.order = from.order, map[uint16]uint64{}
+	to.received, from.received = from.received, map[uint16]struct{}{}
+	to.resuming = true
+	to.Unlock()
+	to.reserveSendQuota()
+	atomic.StoreUint32(&next.State.packetID, atomic.LoadUint32(&cl.State.packetID))
+
+	from.waiting = nil
+	from.next = next
+}
+
+// ResendInflightMessages attempts to resend any pending inflight messages to connected clients.
+func (cl *Client) ResendInflightMessages(force bool) error {
 	for _, tk := range cl.State.Inflight.GetAll(false) {
-		if tk.FixedHeader.Type == packets.Publish {
+		waiting := tk.Expiry < 0 // sendDelayed checks and sends these
+		if !waiting && !cl.canReplay(tk) {
+			continue
+		}
+		if !waiting && tk.FixedHeader.Type == packets.Publish {
 			tk.FixedHeader.Dup = true // [MQTT-3.3.1-1] [MQTT-3.3.1-3]
 		}
 
-		cl.ops.hooks.OnQosPublish(cl, tk, tk.Created, 0)
+		cl.storeInflight(tk) // for the new owner of the session
+		if waiting {
+			continue
+		}
 		err := cl.WritePacket(tk)
 		if err != nil {
 			return err
 		}
 
 		if tk.FixedHeader.Type == packets.Puback || tk.FixedHeader.Type == packets.Pubcomp {
-			if ok := cl.State.Inflight.Delete(tk.PacketID); ok {
-				cl.ops.hooks.OnQosComplete(cl, tk)
+			if ok := cl.State.Inflight.deleteInbound(tk.PacketID); ok {
+				cl.completeInflight(tk)
 				atomic.AddInt64(&cl.ops.info.Inflight, -1)
 			}
 		}
 	}
+	cl.State.Inflight.Lock()
+	cl.State.Inflight.resuming = false
+	cl.State.Inflight.Unlock()
+	cl.sendDelayed()
 
 	return nil
 }
 
-// ClearInflights deletes all inflight messages for the client, e.g. for a disconnected user with a clean session.
+// ClearInflights deletes all inflight messages for the client because its session ends.
+// Publishers that still use this client can't add any more.
 func (cl *Client) ClearInflights() {
+	cl.State.Inflight.Lock()
+	cl.State.Inflight.ended = true
+	cl.State.Inflight.Unlock()
 	for _, tk := range cl.State.Inflight.GetAll(false) {
 		if ok := cl.State.Inflight.Delete(tk.PacketID); ok {
-			cl.ops.hooks.OnQosDropped(cl, tk)
+			cl.dropInflight(tk)
 			atomic.AddInt64(&cl.ops.info.Inflight, -1)
 		}
 	}
@@ -342,20 +555,25 @@ func (cl *Client) ClearInflights() {
 func (cl *Client) ClearExpiredInflights(now, maximumExpiry int64) []uint16 {
 	deleted := []uint16{}
 	for _, tk := range cl.State.Inflight.GetAll(false) {
-		expired := tk.ProtocolVersion == 5 && tk.Expiry > 0 && tk.Expiry < now // [MQTT-3.3.2-5]
+		expired := inflightExpired(tk, now, maximumExpiry)
 
 		// If the maximum message expiry interval is set (greater than 0), and the message
 		// retention period exceeds the maximum expiry, the message will be forcibly removed.
 		enforced := maximumExpiry > 0 && now-tk.Created > maximumExpiry
 
 		if expired || enforced {
-			if ok := cl.State.Inflight.Delete(tk.PacketID); ok {
-				cl.ops.hooks.OnQosDropped(cl, tk)
+			remove := cl.State.Inflight.deleteOutbound
+			if isInbound(tk) {
+				remove = cl.State.Inflight.deleteInbound
+			}
+			if remove(tk.PacketID) {
+				cl.dropInflight(tk)
 				atomic.AddInt64(&cl.ops.info.Inflight, -1)
 				deleted = append(deleted, tk.PacketID)
 			}
 		}
 	}
+	cl.sendDelayed() // expired messages may have freed send quota
 
 	return deleted
 }
@@ -602,7 +820,7 @@ func (cl *Client) WritePacket(pk packets.Packet) error {
 	n, err := func() (int64, error) {
 		cl.Lock()
 		defer cl.Unlock()
-		if len(cl.State.outbound) == 0 {
+		if len(cl.State.outbound) == 0 || pk.FixedHeader.Type == packets.Disconnect { // nothing follows a disconnect to flush it
 			if cl.Net.outbuf == nil {
 				return buf.WriteTo(cl.Net.Conn)
 			}

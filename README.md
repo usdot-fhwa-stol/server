@@ -1,5 +1,19 @@
 # Mochi-MQTT Server
 
+This is FHWA’s fork of Mochi MQTT v2.7.9 for V2X-MB. Import it as
+`github.com/usdot-fhwa-stol/server/v2`. See [V2X-MB changes](V2X_MB_CHANGES.md)
+for the patches and their tests.
+
+Always name a version when you install it:
+
+```sh
+go get github.com/usdot-fhwa-stol/server/v2@v2.7.9-v2x.7
+```
+
+Without one, Go picks the inherited upstream tag `v2.7.9`, which ranks above the
+`-v2x` tags and fails because it declares the original module path. Reject the same
+"upgrade" from dependency bots.
+
 <p align="center">
     
 ![build status](https://github.com/mochi-mqtt/server/actions/workflows/build.yml/badge.svg) 
@@ -127,9 +141,9 @@ Importing Mochi MQTT as a package requires just a few lines of code to get start
 import (
   "log"
 
-  mqtt "github.com/mochi-mqtt/server/v2"
-  "github.com/mochi-mqtt/server/v2/hooks/auth"
-  "github.com/mochi-mqtt/server/v2/listeners"
+  mqtt "github.com/usdot-fhwa-stol/server/v2"
+  "github.com/usdot-fhwa-stol/server/v2/hooks/auth"
+  "github.com/usdot-fhwa-stol/server/v2/listeners"
 )
 
 func main() {

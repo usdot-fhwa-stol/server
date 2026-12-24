@@ -1,4 +1,4 @@
-module github.com/mochi-mqtt/server/v2
+module github.com/usdot-fhwa-stol/server/v2
 
 go 1.21
 
