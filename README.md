@@ -7,7 +7,7 @@ for the patches and their tests.
 Always name a version when you install it:
 
 ```sh
-go get github.com/usdot-fhwa-stol/server/v2@v2.7.9-v2x.5
+go get github.com/usdot-fhwa-stol/server/v2@v2.7.9-v2x.7
 ```
 
 Without one, Go picks the inherited upstream tag `v2.7.9`, which ranks above the
